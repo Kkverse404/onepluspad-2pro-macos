@@ -2666,6 +2666,7 @@ IOReturn dcvsHostDdr(void *,uint32_t kbps)
 /* ===== UniXNU-piano: the idle votes (A830Idle.h, sm8750-gpu-idle=2) ============================================================ */
 A830IdleVotes gIdleVotes;
 uint32_t gIdleDdrFloorKbps;   /* the host DDR vote while the GPU is not idle: S5's floor, or in mode 2 the display's (stageDcvs) */
+bool gIdleRailsAtFloor;       /* mode 2: S10 dropped host CX/MX to gIdle.railVlvl (or railVlvl == 0 keeps S1's rails) */
 struct IdleReport {
     uint64_t periodStart=0,downSince=0,downNs=0;
     uint32_t downs=0,ups=0,slumbers=0,wakes=0,maxWakeUs=0;   /* in the period */
@@ -2692,13 +2693,13 @@ int idleVotesDown()
     const uint32_t floor=adreno830_ddr_kbps(gIdle.ddrLevel);
     int rc=Sm8750RpmhOk;
     if(floor && floor<g830.host.ddr_kbps)rc=Sm8750RpmhHostDdr(&g830.host,floor);
-    if(!rc)rc=Sm8750RpmhHostRailsIdle(&g830.host,gIdle.railVlvl);
+    if(!rc && !gIdleRailsAtFloor)rc=Sm8750RpmhHostRailsIdle(&g830.host,gIdle.railVlvl);
     return rc;
 }
 int idleVotesUp()
 {
     const Adreno830Board *b=g830.board;
-    int rc=Sm8750RpmhHostRails(&g830.host,int(b->knobs.rails));
+    const int rc=gIdleRailsAtFloor?int(Sm8750RpmhOk):Sm8750RpmhHostRails(&g830.host,int(b->knobs.rails));
     const int ddr=g830.host.ddr_kbps==gIdleDdrFloorKbps?int(Sm8750RpmhOk):Sm8750RpmhHostDdr(&g830.host,gIdleDdrFloorKbps);
     return rc?rc:ddr;
 }
@@ -2729,33 +2730,37 @@ uint64_t dcvsIdleTick(void *,uint64_t now,bool quiet,uint64_t lastSubmit)
         }
     }
     r.seenSleptNs=ps.sleptNs;
+    const uint32_t ddrFloor=adreno830_ddr_kbps(gIdle.ddrLevel);
+    const bool votesAtFloor=gIdleRailsAtFloor && (!ddrFloor || g830.host.ddr_kbps<=ddrFloor);
     uint64_t next=0;
-    const A830IdleAction action=gIdleVotes.step(now,quiet,lastSubmit,gIdle.idleMs,&next);
-    if(action==A830IdleDown) {
-        const int rc=idleVotesDown();
-        gIdleVotes.done(action,rc==Sm8750RpmhOk,now,lastSubmit);
-        A830IdleEvent e{};
-        if(rc==Sm8750RpmhOk) {
-            ++r.downs;r.downSince=now;
-            e.kind=A830IdleEventDown;e.count=gIdleVotes.downs;e.ms=(now-lastSubmit)/1000000u;
-            if(A830IdleLogged(e.count))idleEvent(e);
-        } else {
-            (void)idleVotesUp();   /* best effort: what went down comes back */
-            e.kind=A830IdleEventFailed;e.result=rc;e.count=gIdleVotes.failures;
-            idleEvent(e);
-        }
-    } else if(action==A830IdleUp) {
-        const int rc=idleVotesUp();
-        gIdleVotes.done(action,rc==Sm8750RpmhOk,now,lastSubmit);
-        A830IdleEvent e{};
-        if(r.downSince) {r.downNs+=now-r.downSince;e.ms=(now-r.downSince)/1000000u;r.downSince=0;}
-        if(rc==Sm8750RpmhOk) {
-            ++r.ups;
-            e.kind=A830IdleEventUp;e.count=gIdleVotes.ups;
-            if(A830IdleLogged(e.count))idleEvent(e);
-        } else {
-            e.kind=A830IdleEventFailed;e.result=rc;e.count=gIdleVotes.failures;
-            idleEvent(e);
+    if(!votesAtFloor || gIdleVotes.down) {
+        const A830IdleAction action=gIdleVotes.step(now,quiet,lastSubmit,gIdle.idleMs,&next);
+        if(action==A830IdleDown) {
+            const int rc=idleVotesDown();
+            gIdleVotes.done(action,rc==Sm8750RpmhOk,now,lastSubmit);
+            A830IdleEvent e{};
+            if(rc==Sm8750RpmhOk) {
+                ++r.downs;r.downSince=now;
+                e.kind=A830IdleEventDown;e.count=gIdleVotes.downs;e.ms=(now-lastSubmit)/1000000u;
+                if(A830IdleLogged(e.count))idleEvent(e);
+            } else {
+                (void)idleVotesUp();   /* best effort: what went down comes back */
+                e.kind=A830IdleEventFailed;e.result=rc;e.count=gIdleVotes.failures;
+                idleEvent(e);
+            }
+        } else if(action==A830IdleUp) {
+            const int rc=idleVotesUp();
+            gIdleVotes.done(action,rc==Sm8750RpmhOk,now,lastSubmit);
+            A830IdleEvent e{};
+            if(r.downSince) {r.downNs+=now-r.downSince;e.ms=(now-r.downSince)/1000000u;r.downSince=0;}
+            if(rc==Sm8750RpmhOk) {
+                ++r.ups;
+                e.kind=A830IdleEventUp;e.count=gIdleVotes.ups;
+                if(A830IdleLogged(e.count))idleEvent(e);
+            } else {
+                e.kind=A830IdleEventFailed;e.result=rc;e.count=gIdleVotes.failures;
+                idleEvent(e);
+            }
         }
     }
     /* Once a minute, when anything happened in it: the summary (every transition past the logged ones is only counted here). */
@@ -2765,7 +2770,7 @@ uint64_t dcvsIdleTick(void *,uint64_t now,bool quiet,uint64_t lastSubmit)
         if(r.downs || r.ups || r.slumbers || r.wakes) {
             A830IdleEvent e{};e.kind=A830IdleEventSummary;e.ms=(now-r.periodStart)/1000000u;
             e.downs=r.downs;e.ups=r.ups;e.slumbers=r.slumbers;e.wakes=r.wakes;e.maxWakeUs=r.maxWakeUs;
-            e.downPermille=uint32_t(down*1000u/(now-r.periodStart));
+            e.downPermille=votesAtFloor && !r.downs && !r.ups?1000u:uint32_t(down*1000u/(now-r.periodStart));
             idleEvent(e);
         }
         r.periodStart=now;r.downNs=0;if(r.downSince)r.downSince=now;
@@ -2826,22 +2831,39 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
     config.hostFloorKbps=adreno830_ddr_kbps(b->knobs.ddr_floor);
     const A830DcvsTable table={d->votes.level,d->votes.levels,b->ddr_kbps,b->ddr_levels};
 #ifdef ADRENO830_MACOS
-    /* SM8750 bin-2 OPPs (ErhaiGpuInputs.h): wake boost 660 MHz for Android KGSL 80 ms burst window, touch boost 734 MHz. */
-    config.wakeBoostKhz=660000;
-    config.wakeBoostMs=80;
+    /* Touch/keyboard input boost (ErhaiGpuInputs.h SM8750 bin-2 OPP 9 = 734 MHz); non-input wake boost uses Linux
+     * msm_gpu_devfreq.c's 2x pre-idle frequency for polling_ms = 50 ms (A830DcvsConfig::wakeBoostMs). */
     config.touchBoostKhz=734000;
     if(gIdle.mode>=1)config.idleWindowMs=gIdle.windowMs;
     gIdleVotes=A830IdleVotes{};gIdleReport=IdleReport{};
     gIdleDdrFloorKbps=config.hostFloorKbps;
-    /* Mode 2: the boot bandwidth vote goes now that the GMU votes the GPU's own (S5, and at every wake): the host DDR vote falls to
-     * the display's floor for the rest of the boot, unless pagani-gpu-ddr-floor chose a floor. The DCVS thread is not running yet:
-     * this thread still owns the host votes. A failed vote keeps the boot vote (the line says so). */
-    if(gIdle.mode>=2 && !(b->flags&(1u<<Adreno830KnobDdrFloor))) {
-        const uint32_t floor=adreno830_ddr_kbps(gIdle.ddrLevel);
-        if(floor && floor<d->host.ddr_kbps) {
+    gIdleRailsAtFloor=false;
+    /* Mode 2: drop S1/S2 boot DDR and CX/MX votes now that the GMU votes the GPU's own via the GPU RSC (sm8750.dtsi:2556-2559
+     * gpucc LOW_SVS, sm8750.dtsi:4140-4143 mdss NOM_L1 on MMCX -> parent CX at rpmhpd.c:669), unless pagani-gpu-ddr-floor or
+     * pagani-gpu-rails chose an explicit active vote. */
+    if(gIdle.mode>=2) {
+        int ddrRc=Sm8750RpmhOk,railRc=Sm8750RpmhOk;
+        bool dropped=false;
+        if(!(b->flags&(1u<<Adreno830KnobDdrFloor))) {
+            const uint32_t floor=adreno830_ddr_kbps(gIdle.ddrLevel);
+            if(floor && floor<d->host.ddr_kbps) {
+                ddrRc=Sm8750RpmhHostDdr(&d->host,floor);
+                if(ddrRc==Sm8750RpmhOk)gIdleDdrFloorKbps=config.hostFloorKbps=floor;
+                dropped=true;
+            }
+        }
+        if(!(b->flags&(1u<<Adreno830KnobRails))) {
+            if(!gIdle.railVlvl) {
+                gIdleRailsAtFloor=true;
+            } else {
+                railRc=Sm8750RpmhHostRailsIdle(&d->host,gIdle.railVlvl);
+                if(railRc==Sm8750RpmhOk)gIdleRailsAtFloor=true;
+                dropped=true;
+            }
+        }
+        if(dropped) {
             A830IdleEvent e{};e.kind=A830IdleEventFloor;
-            e.result=Sm8750RpmhHostDdr(&d->host,floor);
-            if(e.result==Sm8750RpmhOk)gIdleDdrFloorKbps=config.hostFloorKbps=floor;
+            e.result=ddrRc?ddrRc:railRc;
             idleEvent(e);
         }
     }

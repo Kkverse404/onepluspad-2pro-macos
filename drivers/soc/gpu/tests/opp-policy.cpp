@@ -32,7 +32,7 @@ static void testDeadlineBoost()
 {
     constexpr uint64_t Ms=1000000ull;
     A830DcvsConfig c;
-    c.acd=true;c.sustainKhz=0;c.initialLevel=2;c.initialBus=2;c.wakeBoostKhz=0;
+    c.acd=true;c.sustainKhz=0;c.initialLevel=2;c.initialBus=2;c.wakeBoostMs=0;
     A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
     initBin2(power,recovery,dcvs,c);
     dcvs.serviceTick(gEnv.now);
@@ -149,7 +149,7 @@ static void testDeadlineBoost()
     //    rather than doubling active wakeBoost 342 -> 734 MHz, while a second consecutive miss still escalates.
     A830DcvsConfig wc;
     wc.acd=true;wc.sustainKhz=0;wc.initialLevel=1;wc.initialBus=2;
-    wc.wakeBoostKhz=342000;wc.wakeBoostMs=50;wc.touchBoostKhz=734000;wc.touchHoldMs=300;
+    wc.wakeBoostMs=50;wc.touchBoostKhz=734000;wc.touchHoldMs=300;
     initBin2(power,recovery,dcvs,wc);
     for(unsigned i=0;i<10;++i) {
         gEnv.now+=16*Ms;
@@ -206,7 +206,7 @@ static void testIdleExitWindow()
 {
     constexpr uint64_t Ms=1000000ull;
     A830DcvsConfig c;
-    c.acd=true;c.sustainKhz=0;c.initialLevel=1;c.initialBus=2;c.wakeBoostKhz=0;
+    c.acd=true;c.sustainKhz=0;c.initialLevel=1;c.initialBus=2;c.wakeBoostMs=0;
     c.idleWindowMs=250;
     A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
     initBin2(power,recovery,dcvs,c);
@@ -239,7 +239,7 @@ static void testHangcheckAlignment()
     constexpr uint64_t Ms=1000000ull;
     A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
     A830DcvsConfig c;
-    c.acd=true;c.sustainKhz=0;c.initialLevel=2;c.initialBus=2;c.wakeBoostKhz=0;
+    c.acd=true;c.sustainKhz=0;c.initialLevel=2;c.initialBus=2;c.wakeBoostMs=0;
     initBin2(power,recovery,dcvs,c);
     CHECK(recovery.config().watchdogPeriodMs==250);
     CHECK(recovery.config().watchdogLimitMs==500);
@@ -470,7 +470,7 @@ static void testInputPrewakeAndBoost()
     power.start(1,2);
     A830DcvsConfig c;
     c.acd=true;c.sustainKhz=0;c.initialLevel=1;c.initialBus=2;
-    c.wakeBoostKhz=660000;c.wakeBoostMs=80;c.touchBoostKhz=734000;c.touchHoldMs=300;
+    c.wakeBoostMs=50;c.touchBoostKhz=734000;c.touchHoldMs=300;
     c.idleWindowMs=250;
     static const A830DcvsTable table={bins[2],uint8_t(counts[2]),kDdr,12};
     static const Sm8750TsensIo sensors={nullptr,tsens};
@@ -518,8 +518,182 @@ static void testInputPrewakeAndBoost()
     adreno830_dcvs_set_ceiling(0);
 }
 
+
+static void testDesktopIdleAndPreIdleWakeBoost()
+{
+    constexpr uint64_t Ms=1000000ull;
+
+    // 1. Linux msm_gpu_devfreq.c 2x pre-idle wake boost (50 ms) under the stock 4000 ms P1 slumber threshold:
+    //    - Across 200 ms desktop frame intervals (~5 fps, < 4000 ms slumber so the GPU stays awake with 0 P1 slumbers),
+    //      isolated 160 MHz desktop frames boost to 2 * 160 -> 342 MHz for 50 ms (not 525/660 MHz for 80 ms), drop back
+    //      to 160 MHz at +50 ms so a follow-up frame at +60 ms (< 80 ms burstGapMs) increments lowSubmits, and never
+    //      ratchet preIdleLevel_ across repeated light frames.
+    //    - Medium 342 MHz (level 3) and heavy 660 MHz (level 8) non-input workloads finishing +1 ms after a window boundary
+    //      (so 4 empty cooldown windows run before 64 ms idle) preserve preIdleLevel_ and resume directly at 734 MHz
+    //      (2x 342 MHz, awake idle) and 1100 MHz (2x 660 MHz clamped to ceiling, across 4500 ms P1 slumber on both
+    //      A830WakeSubmit HFI M9 and steer()) for 50 ms, then reset preIdleLevel_ to 160 MHz after a single light repaint.
+    {
+        resetAll();
+        CHECK(A830IdleConfig{}.idleMs==1000);
+        A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
+        gQueuePower=&power;
+        A830PowerConfig pc;
+        pc.slumber=A830SlumberFull;pc.idleMs=4000;pc.touchPrewake=true;
+        CHECK(power.init(pc,gIo,gPowerEnv,gPowerOps)==kIOReturnSuccess);
+        CHECK(recovery.init(A830RecoveryConfig{},gIo,gPowerEnv,gPowerOps,gRecoveryOps,&power)==kIOReturnSuccess);
+        power.start(1,2);
+        A830DcvsConfig c;
+        c.acd=true;c.sustainKhz=0;c.initialLevel=1;c.initialBus=2;
+        c.touchBoostKhz=734000;c.touchHoldMs=300;c.idleWindowMs=250;
+        static const A830DcvsTable table={bins[2],uint8_t(counts[2]),kDdr,12};
+        static const Sm8750TsensIo sensors={nullptr,tsens};
+        temperature=450;
+        CHECK(dcvs.init(c,table,gIo,gPowerEnv,gDcvsOps,&power,&recovery,&sensors)==kIOReturnSuccess);
+        CHECK(dcvs.start()==kIOReturnSuccess);
+
+        auto advanceIdle=[&](uint64_t spanNs) {
+            const uint64_t target=gEnv.now+spanNs;
+            while(gEnv.now<target) {
+                const uint64_t next=dcvs.serviceTick(gEnv.now);
+                gEnv.now=next>gEnv.now && next<target?next:target;
+            }
+            dcvs.serviceTick(gEnv.now);
+        };
+
+        uint32_t seq=0;
+        auto submitLight=[&]() {
+            CHECK(power.acquire()==kIOReturnSuccess);
+            gOps.lastSubmitted=++seq;
+            dcvs.noteSubmit();
+            dcvs.serviceTick(gEnv.now);
+            gEnv.now+=1*Ms;
+            gHw.busyTicks+=uint64_t(A830_XO_HZ)*1/1000;
+            gOps.retired=seq;
+            power.release();
+        };
+
+        submitLight();
+        advanceIdle(200*Ms);
+        CHECK(dcvs.isIdle() && power.phase()==A830PowerActive && power.stats().entries==0);
+
+        for(unsigned frame=0;frame<3;++frame) {
+            CHECK(power.acquire()==kIOReturnSuccess);
+            gOps.lastSubmitted=++seq;
+            dcvs.noteSubmit();
+            dcvs.serviceTick(gEnv.now);
+            CHECK(dcvs.khz(dcvs.level())==342000 && dcvs.policyLevel()==1);
+            gEnv.now+=1*Ms;
+            gHw.busyTicks+=uint64_t(A830_XO_HZ)*1/1000;
+            gOps.retired=seq;
+            power.release();
+            advanceIdle(49*Ms);
+            CHECK(dcvs.level()==1 && dcvs.khz(dcvs.level())==160000);
+            if(frame==0) {
+                advanceIdle(10*Ms);
+                submitLight();
+                CHECK(dcvs.level()==1 && dcvs.stats().lowSubmits==1);
+            }
+            advanceIdle(150*Ms);
+            CHECK(dcvs.isIdle() && power.phase()==A830PowerActive && power.stats().entries==0);
+        }
+
+        // Medium 342 MHz (level 3) steady load + +1 ms phase offset -> 4 empty cooldown windows -> 200 ms awake pause -> resumes at 734 MHz (2x 342).
+        CHECK(power.acquire()==kIOReturnSuccess);
+        gOps.lastSubmitted=++seq;dcvs.noteSubmit();dcvs.serviceTick(gEnv.now);
+        gOps.retired=seq;power.release();
+        for(unsigned w=0;w<5;++w) {
+            CHECK(power.acquire()==kIOReturnSuccess);
+            gOps.lastSubmitted=++seq;dcvs.noteSubmit();
+            gEnv.now+=16*Ms;
+            gHw.busyTicks+=uint64_t(A830_XO_HZ)*12/1000;
+            dcvs.serviceTick(gEnv.now);
+            gOps.retired=seq;power.release();
+        }
+        CHECK(dcvs.policyLevel()==3 && dcvs.khz(dcvs.policyLevel())==342000);
+        CHECK(power.acquire()==kIOReturnSuccess);
+        gOps.lastSubmitted=++seq;dcvs.noteSubmit();
+        gEnv.now+=1*Ms;gHw.busyTicks+=uint64_t(A830_XO_HZ)*1/1000;gOps.retired=seq;power.release();
+        gEnv.now+=15*Ms;dcvs.serviceTick(gEnv.now);
+        for(unsigned w=0;w<4;++w) {gEnv.now+=16*Ms;dcvs.serviceTick(gEnv.now);}
+        advanceIdle(150*Ms);
+        CHECK(dcvs.isIdle() && power.phase()==A830PowerActive);
+        CHECK(power.acquire()==kIOReturnSuccess);
+        gOps.lastSubmitted=++seq;dcvs.noteSubmit();dcvs.serviceTick(gEnv.now);
+        CHECK(dcvs.khz(dcvs.level())==734000);
+        gEnv.now+=1*Ms;gHw.busyTicks+=uint64_t(A830_XO_HZ)*1/1000;gOps.retired=seq;power.release();
+
+        // Heavy 660 MHz (level 8) load + +1 ms phase offset -> 4500 ms pause across P1 slumber -> resumes directly at 1100 MHz ceiling!
+        for(unsigned w=0;w<6;++w) {
+            CHECK(power.acquire()==kIOReturnSuccess);
+            gOps.lastSubmitted=++seq;dcvs.noteSubmit();
+            gEnv.now+=16*Ms;
+            const uint32_t curKhz=dcvs.khz(dcvs.level());
+            uint64_t busyUs=uint64_t(16000)*750/1000*660000/(curKhz?curKhz:160000);
+            if(busyUs>15000)busyUs=15000;
+            gHw.busyTicks+=uint64_t(A830_XO_HZ)*busyUs/1000000ull;
+            dcvs.serviceTick(gEnv.now);
+            gOps.retired=seq;power.release();
+        }
+        CHECK(dcvs.policyLevel()>=8 && dcvs.khz(dcvs.policyLevel())>=660000);
+        CHECK(power.acquire()==kIOReturnSuccess);
+        gOps.lastSubmitted=++seq;dcvs.noteSubmit();
+        gEnv.now+=1*Ms;gHw.busyTicks+=uint64_t(A830_XO_HZ)*1/1000;gOps.retired=seq;power.release();
+        gEnv.now+=15*Ms;dcvs.serviceTick(gEnv.now);
+        for(unsigned w=0;w<4;++w) {gEnv.now+=16*Ms;dcvs.serviceTick(gEnv.now);}
+        advanceIdle(4500*Ms);
+        CHECK(power.phase()==A830PowerSlumber && power.stats().entries==1);
+        CHECK(power.acquire()==kIOReturnSuccess);
+        CHECK(dcvs.khz(power.votedLevel())==1100000);
+        gOps.lastSubmitted=++seq;dcvs.noteSubmit();dcvs.serviceTick(gEnv.now);
+        CHECK(dcvs.khz(dcvs.level())==1100000);
+        // Single 1 ms light repaint resets the NEXT idle's preIdleLevel_ back to 160 MHz (342 MHz wake).
+        gEnv.now+=1*Ms;gHw.busyTicks+=uint64_t(A830_XO_HZ)*1/1000;gOps.retired=seq;power.release();
+        advanceIdle(49*Ms);
+        CHECK(dcvs.level()==1);
+        advanceIdle(4500*Ms);
+        CHECK(power.phase()==A830PowerSlumber && power.stats().entries==2);
+        CHECK(power.acquire()==kIOReturnSuccess);
+        CHECK(dcvs.khz(power.votedLevel())==342000);
+        gOps.lastSubmitted=++seq;dcvs.noteSubmit();dcvs.serviceTick(gEnv.now);
+        CHECK(dcvs.khz(dcvs.level())==342000);
+        gOps.retired=seq;power.release();
+    }
+
+    // 2. wakeBoostMs == 0 disables wake boost and schedules the stretched 250 ms idleWindowMs without spurious wakeups.
+    {
+        resetAll();
+        A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
+        gQueuePower=&power;
+        A830IdleConfig idle;idle.mode=1;
+        CHECK(power.init(A830PowerConfig{},gIo,gPowerEnv,gPowerOps)==kIOReturnSuccess);
+        CHECK(recovery.init(A830RecoveryConfig{},gIo,gPowerEnv,gPowerOps,gRecoveryOps,&power)==kIOReturnSuccess);
+        power.start(1,2);
+        A830DcvsConfig c;
+        c.acd=true;c.sustainKhz=0;c.initialLevel=1;c.initialBus=2;
+        c.wakeBoostMs=0;c.touchBoostKhz=734000;c.touchHoldMs=300;c.idleWindowMs=idle.windowMs;
+        static const A830DcvsTable table={bins[2],uint8_t(counts[2]),kDdr,12};
+        static const Sm8750TsensIo sensors={nullptr,tsens};
+        temperature=450;
+        CHECK(dcvs.init(c,table,gIo,gPowerEnv,gDcvsOps,&power,&recovery,&sensors)==kIOReturnSuccess);
+        CHECK(dcvs.start()==kIOReturnSuccess);
+        dcvs.serviceTick(gEnv.now);
+        gEnv.now+=16*Ms;
+        uint64_t next=dcvs.serviceTick(gEnv.now);
+        CHECK(dcvs.isIdle() && dcvs.level()==1 && next>=gEnv.now+idle.windowMs*Ms);
+        gOps.lastSubmitted=1;gOps.retired=0;
+        dcvs.noteSubmit();
+        dcvs.serviceTick(gEnv.now);
+        CHECK(dcvs.level()==1 && dcvs.stats().wakeBoosts==0);
+        gEnv.now+=1*Ms;gHw.busyTicks+=uint64_t(A830_XO_HZ)*1/1000;gOps.retired=1;
+        gEnv.now+=15*Ms;dcvs.serviceTick(gEnv.now);
+        for(unsigned i=0;i<3;++i) {gEnv.now+=16*Ms;next=dcvs.serviceTick(gEnv.now);}
+        CHECK(dcvs.isIdle() && dcvs.level()==1 && next>=gEnv.now+idle.windowMs*Ms);
+    }
+}
+
 int main()
 {
+    testDesktopIdleAndPreIdleWakeBoost();
     testOppMaxPublication();
     testFullTableAndAcd();
     testVoteFailures();

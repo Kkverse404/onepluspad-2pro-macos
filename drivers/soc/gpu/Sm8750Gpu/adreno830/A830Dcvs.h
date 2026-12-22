@@ -20,7 +20,7 @@
  *   down: one level after 4 consecutive windows (6 right after a step up) whose demand is <= 0.85 x the next lower level (above 734 MHz
  *       <= the next lower level: nothing keeps a load there that does not need it);
  *   idle: 64 ms without a submission and the ring empty -> the floor (pagani-gpu-dcvs-min, 160 MHz);
- *   wake boost: the first submission after idle -> at least 525 MHz for 50 ms;
+ *   wake boost: the first submission after idle -> 2x the pre-idle frequency for 50 ms (Linux msm_gpu_devfreq.c);
  *   touch boost: a new touch (PaganiInput's pagani_input_touch_events) -> at least 525 MHz until 300 ms after the last;
  *   under a boost the governor level follows demand up, so the boost does not end in a drop to the floor and the burst of
  *       saturated windows that follows it;
@@ -80,7 +80,8 @@ struct A830DcvsConfig {
     uint32_t idleMs=64;
     /* A submission this long after the previous one begins a burst (machdep.sm8750_gpu_busy; Android's 80 ms KGSL idle timer). */
     uint32_t burstGapMs=80;
-    uint32_t wakeBoostKhz=525000,wakeBoostMs=50;
+    /* Linux drivers/gpu/drm/msm/msm_gpu_devfreq.c:124, 270-292, 335-337: 2x pre-idle freq for polling_ms = 50 ms (0 disables). */
+    uint32_t wakeBoostMs=50;
     uint32_t touchBoostKhz=525000,touchHoldMs=300;
     uint16_t lateBusyPermille=500;
     uint32_t lateHoldMs=100;
@@ -199,6 +200,7 @@ private:
     uint8_t wantedLevel(uint64_t now,bool includeWake) const;
     void vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille);
     uint8_t fixedLevel() const;
+    uint8_t wakeTargetLevel() const;
     void updateWakeTargets();
     void sampleThermal();   /* the GPU sensors for the status rows and adreno830_thermal_state() */
     void publishThermal(bool active);   /* the word adreno830_thermal_state() reads */
@@ -236,7 +238,7 @@ private:
     uint32_t boostKhz_=0;uint64_t boostUntilNs_=0;   /* requestBoost: the floor and its end */
     uint32_t boostCapKhz_=0;uint64_t boostCapUntilNs_=0;   /* a boost's cap and its end */
     uint64_t wakeUntil_=0,touchUntil_=0,lateUntil_=0;
-    uint8_t lateLevel_=0;
+    uint8_t preIdleLevel_=1,wakeBoostLevel_=0,lateLevel_=0;
     uint32_t lastBusyPermille_=0;
     uint64_t windowBusyNs_=0;   /* the last window's busy time */
     /* hooks */

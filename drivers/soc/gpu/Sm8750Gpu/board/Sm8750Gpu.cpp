@@ -652,10 +652,11 @@ extern "C" void adreno830_board_idle_event(const A830IdleEvent *e)
     break;
   case A830IdleEventFloor:
     if (!e->result)
-      gpuLine("idle: the boot DDR vote went to the display's floor, level %u (%u MB/s); the GMU votes the GPU's own", e->ddrLevel,
-              e->ddrKbps / 1000);
+      gpuLine("idle: boot host votes went to display/lit floors, DDR level %u (%u MB/s) CX %#x MX %#x; the GMU votes the GPU's own",
+              e->ddrLevel, e->ddrKbps / 1000, e->cxVlvl, e->mxVlvl);
     else
-      gpuLine("idle: the boot DDR vote could not drop (rpmh %d): level %u (%u MB/s) stays", e->result, e->ddrLevel, e->ddrKbps / 1000);
+      gpuLine("idle: boot host votes could not drop (rpmh %d): DDR level %u (%u MB/s) CX %#x MX %#x", e->result, e->ddrLevel,
+              e->ddrKbps / 1000, e->cxVlvl, e->mxVlvl);
     break;
   case A830IdleEventSummary:
     gpuLine("idle last %llu s: votes down %u, up %u, down %u.%u %% of the time; slumbers %u, wakes %u, longest wake %u.%03u ms",

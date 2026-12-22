@@ -159,7 +159,7 @@ static void testBoosts()
 {
     boot();
     settle();
-    /* Wake boost: first submission after idle -> 525 MHz (g6) for 50 ms, applied at once. */
+    /* Wake boost: first submission after 160 MHz floor idle -> 2x 160 MHz = 342 MHz (g3) for 50 ms, applied at once. */
     steps(6,0,false);
     CHECK(gDcvs.level()==1);
     gEnv.now+=1000000;
@@ -167,9 +167,9 @@ static void testBoosts()
     ++gOps.lastSubmitted;gOps.retired=gOps.lastSubmitted;
     CHECK(gEnv.wakes>=1);   /* the thread is woken for it */
     gDcvs.serviceTick(gEnv.now);
-    CHECK(gDcvs.level()==6 && gDcvs.stats().wakeBoosts>=1);
+    CHECK(gDcvs.level()==3 && gDcvs.stats().wakeBoosts>=1);
     steps(2,100);
-    CHECK(gDcvs.level()==6);
+    CHECK(gDcvs.level()==3);
     steps(2,100);
     CHECK(gDcvs.level()==1);
     /* Without the adreno830_dcvs_submit() hook a new ring seqno counts as the submission (one tick later). */
@@ -179,7 +179,7 @@ static void testBoosts()
     ++gOps.lastSubmitted;gOps.retired=gOps.lastSubmitted;
     gEnv.now+=1000000;
     gDcvs.serviceTick(gEnv.now);
-    CHECK(gDcvs.level()==6 && gDcvs.stats().wakeBoosts==boosts+1);
+    CHECK(gDcvs.level()==3 && gDcvs.stats().wakeBoosts==boosts+1);
     steps(4,100,false);
     CHECK(gDcvs.level()==1);
     /* Touch boost: >= 525 MHz (g6) until 300 ms after the last touch. */
@@ -1151,7 +1151,7 @@ static void testBoost342c()
     adreno830_profile_value=A830ProfileAnnibale;
     uint64_t a[6],b[6];
     A830DcvsConfig c;c.initialLevel=1;c.initialBus=2;c.inputFloorKhz=342000;
-    c.wakeBoostKhz=0;                         /* sm8750-gpu-idle=1, as on the daily line: no wake boost, the 250 ms idle window */
+    c.wakeBoostMs=0;                         /* sm8750-gpu-idle=1, as on the daily line: no wake boost, the 250 ms idle window */
 #ifdef ADRENO830_MACOS
     c.idleWindowMs=250;
 #endif
@@ -1207,7 +1207,7 @@ static void testFullOpp()
     adreno830_profile_value=A830ProfileAnnibale;
     constexpr uint64_t Ms10=10000000ull;
     A830DcvsConfig c;c.initialLevel=1;c.initialBus=2;c.maxLevel=11;c.maxMhz=900;c.maxGiven=true;c.acd=true;
-    c.kgsl=true;c.windowMs=10;c.idleMs=80;c.sustainKhz=0;c.wakeBoostKhz=0;
+    c.kgsl=true;c.windowMs=10;c.idleMs=80;c.sustainKhz=0;c.wakeBoostMs=0;
     boot(c);
     for(unsigned i=0;i<20;++i)step(0,false,Ms10);
     CHECK(gDcvs.level()==1 && gDcvs.ceiling()==11);

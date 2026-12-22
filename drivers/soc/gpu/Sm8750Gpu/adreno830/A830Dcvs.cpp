@@ -65,6 +65,7 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     setAcd(config.acd);
     __atomic_store_n(&published_,0u,__ATOMIC_RELEASE);
     policy_=level_;
+    preIdleLevel_=max8(level_,floor_);wakeBoostLevel_=0;
     haveSample_=false;down_=saturated_=0;raisedLast_=false;idle_=false;
     wakeUntil_=touchUntil_=lateUntil_=0;lateLevel_=0;lastBusyPermille_=0;windowBusyNs_=0;
     submits_=seenSubmits_=vsyncs_=windowVsyncs_=late_=seenLate_=underrunTotal_=seenUnderruns_=0;
@@ -107,6 +108,7 @@ void A830Dcvs::setAcd(bool running)
     knobCeiling_=levelAtMost(maxKhz);
     stats_.ceilingWhy=why;
     if(floor_>knobCeiling_)floor_=knobCeiling_;
+    if(initialized_)updateWakeTargets();
 }
 
 IOReturn A830Dcvs::start()
@@ -193,10 +195,20 @@ uint32_t A830Dcvs::abQuantize(uint32_t abKbps,uint32_t topKbps)
     return uint32_t(vote)<<16|1u<<8;
 }
 
+uint8_t A830Dcvs::wakeTargetLevel() const
+{
+    /* Linux drivers/gpu/drm/msm/msm_gpu_devfreq.c:270-292, 335-337: msm_devfreq_boost(gpu, 2). */
+    if(!config_.wakeBoostMs)return floor_;
+    const uint8_t base=max8(preIdleLevel_,floor_);
+    const uint64_t doubled=uint64_t(khz(base))*2u;
+    const uint32_t targetKhz=doubled>0xFFFFFFFFull?0xFFFFFFFFu:uint32_t(doubled);
+    return min8(max8(levelAtLeast(targetKhz),floor_),ceiling());
+}
+
 void A830Dcvs::updateWakeTargets()
 {
     const uint8_t top=ceiling();
-    const uint8_t submit=min8(max8(levelAtLeast(config_.wakeBoostKhz),floor_),top);
+    const uint8_t submit=wakeTargetLevel();
     const uint8_t touch=min8(max8(levelAtLeast(config_.touchBoostKhz),floor_),top);
     power_->setWakeTargets(submit,busOf(submit),touch,busOf(touch));
 }
@@ -423,7 +435,7 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         const uint64_t boostEnd=__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE);
         if(boostEnd>now && boostEnd<next)next=boostEnd;
         if(touchUntil_>now && touchUntil_<next)next=touchUntil_;
-        if(wakeUntil_>now && wakeUntil_<next)next=wakeUntil_;
+        if(config_.wakeBoostMs && wakeUntil_>now && wakeUntil_<next)next=wakeUntil_;
 #endif
     } else {
         /* Asleep (or being recovered): no register, no vote. The GPU is idle, so the governor sits at the floor and
@@ -437,7 +449,10 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
                 __atomic_store_n(&deadlineInbox_[i].state,0u,__ATOMIC_RELEASE);
         for(auto &entry:deadlines_)entry={};
         publishThermal(false);   /* no sensor read while asleep: the CPU governor sees no GPU limit */
-        __atomic_store_n(&idle_,true,__ATOMIC_RELEASE);
+        if(!__atomic_load_n(&idle_,__ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&idle_,true,__ATOMIC_RELEASE);
+            updateWakeTargets();
+        }
         const uint8_t level=wanted(now);
         power_->setTarget(level,busOf(level));
 #ifndef ADRENO830_MACOS
@@ -585,14 +600,19 @@ uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,bool active)
     uint8_t limit=max8(sustainLevel_,policy_);
     if(saturated_>=config_.sustainWindows) {limit=min8(uint8_t(limit+1),table_.count);saturated_=0;}
     if(policy>limit) {policy=limit;++stats_.sustainHolds;}
-    /* Idle: 64 ms without a submission and nothing in flight -> the floor. */
+    if(policy<floor_)policy=floor_;
+    if(policy>ceiling())policy=ceiling();
+    /* Linux drivers/gpu/drm/msm/msm_gpu_devfreq.c:355, 361: record active pre-idle level without eroding across empty cooldown windows. */
+    if(!__atomic_load_n(&idle_,__ATOMIC_ACQUIRE) && (active || busyPermille>0))preIdleLevel_=policy;
+    /* Idle: 64 ms (> 50 ms polling_ms) without a submission and nothing in flight -> the floor. */
     const uint64_t lastSubmit=__atomic_load_n(&lastSubmitNs_,__ATOMIC_ACQUIRE);
     if(!active && now-lastSubmit>=ms(config_.idleMs)) {
         policy=floor_;down_=saturated_=0;raisedLast_=false;
-        __atomic_store_n(&idle_,true,__ATOMIC_RELEASE);
+        if(!__atomic_load_n(&idle_,__ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&idle_,true,__ATOMIC_RELEASE);
+            updateWakeTargets();
+        }
     }
-    if(policy<floor_)policy=floor_;
-    if(policy>ceiling())policy=ceiling();
     return policy;
 }
 
@@ -690,14 +710,19 @@ void A830Dcvs::checkDeadlineBoost(uint64_t now,uint64_t *nextTrigger)
 
 void A830Dcvs::steer(uint64_t now)
 {
-    /* Wake boost: the first submission after idle -> >= 525 MHz for 50 ms. */
+    /* Wake boost (Linux drivers/gpu/drm/msm/msm_gpu_devfreq.c:124, 270-292, 335-337): 2x pre-idle frequency for 50 ms. */
     const uint32_t submits=__atomic_load_n(&submits_,__ATOMIC_RELAXED);
     if(submits!=seenSubmits_) {
         seenSubmits_=submits;
         if(__atomic_load_n(&idle_,__ATOMIC_ACQUIRE)) {
             __atomic_store_n(&idle_,false,__ATOMIC_RELEASE);
-            wakeUntil_=now+ms(config_.wakeBoostMs);
-            ++stats_.wakeBoosts;
+            if(config_.wakeBoostMs) {
+                wakeBoostLevel_=wakeTargetLevel();
+                wakeUntil_=now+ms(config_.wakeBoostMs);
+                ++stats_.wakeBoosts;
+            }
+            preIdleLevel_=floor_;
+            updateWakeTargets();
         }
     }
     const uint8_t level=wanted(now);
@@ -709,7 +734,7 @@ uint8_t A830Dcvs::wantedLevel(uint64_t now,bool includeWake) const
 {
     if(!config_.governor)return fixedLevel();
     uint8_t level=policy_;
-    if(includeWake && now<wakeUntil_)level=max8(level,levelAtLeast(config_.wakeBoostKhz));
+    if(includeWake && config_.wakeBoostMs && now<wakeUntil_)level=max8(level,wakeBoostLevel_);
     if(now<touchUntil_)level=max8(level,levelAtLeast(config_.touchBoostKhz));
     if(now<lateUntil_)level=max8(level,lateLevel_);
     if(deadlineBoostActive(now))level=max8(level,deadlineBoostLevel_);

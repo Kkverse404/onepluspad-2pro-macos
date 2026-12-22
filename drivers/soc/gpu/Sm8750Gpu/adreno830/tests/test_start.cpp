@@ -2165,40 +2165,44 @@ int main()
             CHECK(run(&b)==kIOReturnSuccess && powerStarted);
             CHECK(powerConfig.slumber==m.want && powerConfig.touchPrewake &&
                   (m.want==A830SlumberOff || powerConfig.idleMs==1000));
-            CHECK(lastDcvs.wakeBoostKhz==660000u && lastDcvs.wakeBoostMs==80u &&
+            CHECK(lastDcvs.wakeBoostMs==50u &&
                   lastDcvs.touchBoostKhz==734000u && lastDcvs.idleWindowMs==(m.mode?250u:0u) &&
                   (lastDcvsOps.idleTick!=nullptr)==m.tick);
             ++idleCases;
         }
-        /* Mode 2 by default: the boot DDR vote (level 11) falls to the display's floor at S10, after S5's, before the DCVS starts;
-         * the idle votes then move the rails alone. */
+        /* Mode 2 by default: both the boot DDR vote (level 11) and host CX/MX rails drop permanently at S10 before the DCVS starts;
+         * dcvsIdleTick then sends no rail re-raise on activity. */
         testIdle=A830IdleConfig{};testIdle.mode=2;
         idleEvents.clear();
         b=board13t();
         CHECK(run(&b)==kIOReturnSuccess && ddrVotes==std::vector<uint32_t>({18597656,6671875}) && lastDcvs.hostFloorKbps==6671875);
-        CHECK(position("Sm8750RpmhHostDdr")<position("A830Dcvs::init") && trace[size_t(position("A830Dcvs::init"))-1]=="Sm8750RpmhHostDdr");
+        CHECK(position("Sm8750RpmhHostDdr")<position("Sm8750RpmhHostRailsIdle") &&
+              position("Sm8750RpmhHostRailsIdle")<position("A830Dcvs::init"));
+        CHECK(called("rails-idle")==1 && trace[size_t(position("A830Dcvs::init"))-1]=="Sm8750RpmhHostRailsIdle");
         CHECK(idleEvents.size()==1 && idleEvents[0].kind==A830IdleEventFloor && idleEvents[0].result==0 && idleEvents[0].ddrLevel==5);
         auto tick=lastDcvsOps.idleTick;
         const uint64_t s=5000000000ull,ms=1000000ull;
         ddrVotes.clear();idleEvents.clear();
         unsigned top=called("rails-top");
-        CHECK(tick(nullptr,s+1000*ms,true,s)==0 && ddrVotes.empty() && called("rails-idle")==1 && trace.back()=="Sm8750RpmhHostRailsIdle");
-        CHECK(idleEvents.size()==1 && idleEvents[0].kind==A830IdleEventDown && idleEvents[0].ddrLevel==5);
-        CHECK(tick(nullptr,s+2001*ms,true,s+2000*ms)==0 && ddrVotes.empty() && called("rails-top")==top+1 &&
-              trace.back()=="Sm8750RpmhHostRails");
-        CHECK(idleEvents.size()==2 && idleEvents[1].kind==A830IdleEventUp && idleEvents[1].ddrLevel==5);
+        CHECK(tick(nullptr,s+1000*ms,true,s)==0 && ddrVotes.empty() && called("rails-idle")==1 && idleEvents.empty());
+        CHECK(tick(nullptr,s+2001*ms,true,s+2000*ms)==0 && ddrVotes.empty() && called("rails-top")==top && idleEvents.empty());
         ++idleCases;
-        /* A failed floor vote: the boot vote stays, the line says so, the idle votes carry the DDR. */
+        /* A failed floor vote: the boot DDR vote stays, the line says so, the idle votes carry the DDR while rails stay at floor. */
         ddrFailKbps=6671875;
         idleEvents.clear();
         b=board13t();
         CHECK(run(&b)==kIOReturnSuccess && lastDcvs.hostFloorKbps==18597656 && ddrVotes==std::vector<uint32_t>({18597656}));
         CHECK(idleEvents.size()==1 && idleEvents[0].kind==A830IdleEventFloor && idleEvents[0].result==Sm8750RpmhTimeout &&
-              idleEvents[0].ddrLevel==11);
+              idleEvents[0].ddrLevel==11 && called("rails-idle")==1);
         ddrFailKbps=0;
+        tick=lastDcvsOps.idleTick;
+        ddrVotes.clear();idleEvents.clear();
+        top=called("rails-top");
+        CHECK(tick(nullptr,s+1000*ms,true,s)==0 && ddrVotes==std::vector<uint32_t>({6671875}) && called("rails-idle")==1);
+        CHECK(tick(nullptr,s+2001*ms,true,s+2000*ms)==0 && ddrVotes==std::vector<uint32_t>({6671875,18597656}) && called("rails-top")==top);
         ++idleCases;
-        /* sm8750-gpu-ddr-floor given (here the boot level): no S10 drop; the idle votes take the DDR down and back. */
-        b=board13t();b.knobs.ddr_floor=11;b.flags|=1u<<Adreno830KnobDdrFloor;
+        /* Explicit pagani-gpu-ddr-floor and pagani-gpu-rails given: no S10 drop; the idle votes take DDR and rails down and back. */
+        b=board13t();b.knobs.ddr_floor=11;b.flags|=(1u<<Adreno830KnobDdrFloor)|(1u<<Adreno830KnobRails);
         CHECK(run(&b)==kIOReturnSuccess && ddrVotes==std::vector<uint32_t>({18597656}));
         tick=lastDcvsOps.idleTick;
         ddrVotes.clear();idleEvents.clear();

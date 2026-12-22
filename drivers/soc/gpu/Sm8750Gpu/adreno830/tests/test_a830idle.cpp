@@ -94,7 +94,7 @@ static void testDcvsFloor()
 {
     A830DcvsConfig config;
     config.initialLevel=1;config.initialBus=2;
-    config.wakeBoostKhz=0;config.idleWindowMs=250;
+    config.wakeBoostMs=0;config.idleWindowMs=250;
     boot(config);
     for(int i=0;i<10;++i)step(0,false);
     for(int i=0;i<10;++i)step(0,false,100000000ull);   /* quiet for a second */
@@ -108,7 +108,7 @@ static void testDcvsFloor()
     const uint64_t next=step(150,true,1000000ull);
     CHECK(gEnv.wakes==wakes+1 && next<=gEnv.now+WindowNs);   /* and the windows are 16 ms again */
     for(int i=0;i<4;++i)step(150,false);
-    CHECK(gDcvs.level()==1 && gDcvs.stats().wakeBoosts>=1);
+    CHECK(gDcvs.level()==1 && gDcvs.stats().wakeBoosts==0);
     /* A saturated load still climbs. */
     for(int i=0;i<4;++i)step(950,true);
     CHECK(gDcvs.level()>1);
@@ -118,7 +118,7 @@ static void testDcvsFloor()
     boot(boosted);
     for(int i=0;i<10;++i)step(0,false,100000000ull);
     step(150,true,1000000ull);
-    CHECK(gDcvs.level()>=gDcvs.levelAtLeast(525000));
+    CHECK(gDcvs.level()>=gDcvs.levelAtLeast(320000));
     /* The login screen of 2026-11-11: about 10 frames a second of 2.5 ms of 342 MHz work, 5.3 ms at 160 MHz (a third of a window):
      * the floor throughout without the boost; with it, every frame above the floor. And a light 120 Hz desktop (a window dragged,
      * 2.5 ms of 342 MHz work every 8.3 ms frame: 64 % busy at 160 MHz, demand 137 MHz) stays at the floor too. */
