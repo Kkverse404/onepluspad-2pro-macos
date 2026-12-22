@@ -479,8 +479,7 @@ void testUninterruptedQuantumRise()
     governor::Tracker tracker;
     tracker.halfLife = 32000;
     governor::SchedutilDomain policy;
-    policy.upRateLimitAbs = governor::rateLimitUs(domain);
-    policy.downRateLimitAbs = governor::downRateLimitUs(domain);
+    policy.rateLimitAbs = governor::rateLimitUs(domain);
     policy.maxLevel = domain.count - 1;
     uint32_t reg = domain.levels[0].key;
     scmi::FastChannel channel{&reg};
@@ -506,23 +505,23 @@ void testUninterruptedQuantumRise()
     CHECK(requested == 1u);
     CHECK(rise(requested) == 1 && reg == domain.levels[1].key);
     CHECK(tracker.coreInteractiveFloorKhz(0, quantum) == 0u);
-    now += policy.upRateLimitAbs - 1;
+    now += policy.rateLimitAbs - 1;
     CHECK(rise(2) < 0);
 
     // The preceding candidate is stale by the time this writer owns the shared domain.
     ++now;
     CHECK(policy.commitFast(channel, domain, 3, clock) == 3);
-    now += policy.upRateLimitAbs;
+    now += policy.rateLimitAbs - 1;
+    CHECK(policy.commitFast(channel, domain, 2, clock) < 0);
+    ++now;
     CHECK(rise(requested) < 0);
     policy.maxLevel = 2;
     CHECK(rise(4) < 0);
 
-    // Asymmetric down rate limit: lowering blocks until downRateLimitAbs elapses, while Clamp is immediate.
-    CHECK(policy.commitFast(channel, domain, 2, clock) < 0);
-    now += policy.downRateLimitAbs - policy.upRateLimitAbs - 1;
-    CHECK(policy.commitFast(channel, domain, 2, clock) < 0);
-    ++now;
+    // Symmetric hardware rate limit permits lowering once rateLimitAbs elapses, while Clamp is immediate.
     CHECK(policy.commitFast(channel, domain, 2, clock) == 2 && reg == domain.levels[2].key);
+    now += policy.rateLimitAbs - 1;
+    CHECK(policy.commitFast(channel, domain, 1, clock) < 0);
     policy.maxLevel = 1;
     CHECK(policy.commitFast(channel, domain, 1, clock, governor::FastRequest::Clamp) == 1 && reg == domain.levels[1].key);
 }
@@ -532,8 +531,7 @@ void testDelayedSecondDomainWrite()
     const auto dom = makeDomain(kPrimeOpps);
     governor::SchedutilDomain policy[2]{};
     for (auto &ds : policy) {
-        ds.upRateLimitAbs = 100;
-        ds.downRateLimitAbs = 100;
+        ds.rateLimitAbs = 100;
         ds.maxLevel = dom.count - 1;
     }
     uint32_t reg[2]{};
@@ -620,6 +618,150 @@ void testIdleReleaseAndPeriodicDaemonWakeDropsToMinOpp()
     }
 }
 
+void testNewThreadQuantumRampAndPeriodicShortWorkers()
+{
+    const scmi::Domain perf = makeDomain(kPerfOpps);
+    const scmi::Domain prime = makeDomain(kPrimeOpps);
+    constexpr uint64_t kUs = 192ULL;
+    constexpr uint64_t kStep = 50ULL * kUs;
+    constexpr uint64_t kPrimeMask = (1ULL << 6) | (1ULL << 7);
+
+    // 1. Newly spawned CPU-bound thread on idle Perf and idle Prime driven strictly by realistic 10 ms
+    //    XNU QUANTUM_EXPIRY ticks must jump immediately above OPP 0 at t = 0 and reach maxKhz by 60 ms
+    //    with > 75% of max work over [0, 70 ms], while a second new thread on that busy core receives
+    //    half of the remaining static capacity ((kUtilOne - core.rqFiUtil) / 2, fair.c:1314-1315).
+    for (int domIdx = 0; domIdx < 2; ++domIdx) {
+        const scmi::Domain &dom = domIdx ? prime : perf;
+        const unsigned cpu = domIdx ? 6u : 0u;
+        const uint64_t mask = 1ULL << cpu;
+        const uint32_t maxKhz = dom.levels[15].khz;
+
+        governor::Tracker tr{};
+        tr.halfLife = 32000ULL * kUs;
+        governor::SchedutilDomain sd{};
+        sd.rateLimitAbs = uint64_t(governor::rateLimitUs(dom)) * kUs;
+        sd.maxLevel = 15;
+        uint32_t curLevel = 0;
+        const scmi::FastChannel fc{&curLevel};
+
+        governor::ThreadLoad first{};
+        uint64_t ts = 10000ULL * kUs;
+        tr.contextSwitch(cpu, ts, nullptr, &first, dom.levels[curLevel].khz, maxKhz);
+        const unsigned t0Target =
+            sd.clampLevel(scmi::slowestAtLeast(dom, tr.domainDemandKhz(mask, ts, dom.levels[curLevel].khz, maxKhz, maxKhz, unsigned(domIdx))));
+        CHECK(sd.commitFast(fc, dom, t0Target, [ts] { return ts; }) > 0);
+        CHECK(curLevel >= 8u);  // >= 2.2272 GHz Perf (OPP 9) / >= 2.7456 GHz Prime (OPP 8) at t = 0
+
+        double workKhzMs = 0;
+        for (unsigned q = 1; q <= 7; ++q) {
+            workKhzMs += double(dom.levels[curLevel].khz) * 10.0;
+            ts += 10000ULL * kUs;  // 10 ms XNU AMP quantum
+            const uint32_t req = tr.domainDemandKhz(mask, ts, dom.levels[curLevel].khz, maxKhz, maxKhz, unsigned(domIdx));
+            const unsigned target = sd.clampLevel(scmi::slowestAtLeast(dom, req));
+            sd.commitFast(fc, dom, target, [ts] { return ts; }, governor::FastRequest::RiseOnly);
+            if (q == 6) CHECK(dom.levels[curLevel].khz == maxKhz);
+        }
+        CHECK(workKhzMs > 0.75 * double(maxKhz) * 70.0);
+
+        governor::ThreadLoad secondInfant{};
+        ts += 10000ULL * kUs;
+        tr.contextSwitch(cpu, ts, &first, &secondInfant, maxKhz, maxKhz);
+        CHECK(tr.cores[cpu].rqUtil > governor::kUtilOne / 2);
+        CHECK(tr.cores[cpu].rqFiUtil > governor::kUtilOne / 2);
+        CHECK(secondInfant.util == (governor::kUtilOne - tr.cores[cpu].rqUtil) / 2);
+        CHECK(secondInfant.fiUtil == (governor::kUtilOne - tr.cores[cpu].rqFiUtil) / 2);
+        CHECK(secondInfant.fiUtil < governor::kUtilOne / 4);
+
+        // Guard unsigned underflow if rqUtil/rqFiUtil ever saturates at or above kUtilOne.
+        tr.cores[cpu].rqUtil = governor::kUtilOne;
+        tr.cores[cpu].rqFiUtil = governor::kUtilOne + 1u;
+        governor::ThreadLoad saturatedInfant{};
+        ts += 100ULL * kUs;
+        tr.contextSwitch(cpu, ts, &secondInfant, &saturatedInfant, maxKhz, maxKhz);
+        CHECK(saturatedInfant.util == 0u && saturatedInfant.fiUtil == 0u);
+    }
+
+    // 2. Iso-work periodic light workload (12.5 Hz / 80 ms light Metal frame + 3x 4 ms short workers
+    //    on Prime cores 6-7), verified for both persistent pooled worker threads and newly spawned
+    //    short workers: completes every batch on schedule with 0% active residency in 2.84-3.32 GHz.
+    for (bool pooledWorkers : {true, false}) {
+        governor::Tracker tr{};
+        tr.halfLife = 32000ULL * kUs;
+        governor::SchedutilDomain sd{};
+        sd.rateLimitAbs = uint64_t(governor::rateLimitUs(prime)) * kUs;
+        sd.maxLevel = 15;
+        uint32_t curLevel = 0;
+        const scmi::FastChannel fc{&curLevel};
+        const uint32_t maxKhz = prime.levels[15].khz;
+
+        struct SimTask {
+            double leftMcycles = 0;
+            governor::ThreadLoad load{};
+        } tasks[4]{};
+
+        int running[2] = {-1, -1};
+        uint64_t nextBatch = 10000ULL * kUs;
+        uint64_t nextPoll = nextBatch + 100000ULL * kUs;
+        const uint64_t warmAt = nextBatch + 8ULL * 80000ULL * kUs;
+        const uint64_t end = nextBatch + 28ULL * 80000ULL * kUs;
+        uint64_t activeTicks284To332 = 0, totalActiveTicks = 0;
+        unsigned batches = 0;
+
+        for (uint64_t t = nextBatch; t <= end; t += kStep) {
+            if (t >= nextBatch && batches < 28) {
+                tasks[0].leftMcycles += 1.5 * 2.2464;
+                for (int i = 1; i <= 3; ++i) {
+                    if (!pooledWorkers) tasks[i].load = {};
+                    tasks[i].leftMcycles += 4.0 * 2.2464;
+                }
+                nextBatch += 80000ULL * kUs;
+                ++batches;
+            }
+            int assigned[2] = {-1, -1};
+            for (int idx = 0; idx < 4; ++idx) {
+                if (tasks[idx].leftMcycles <= 0) continue;
+                if (running[0] == idx && assigned[0] < 0) { assigned[0] = idx; continue; }
+                if (running[1] == idx && assigned[1] < 0) { assigned[1] = idx; continue; }
+                if (assigned[0] < 0) assigned[0] = idx;
+                else if (assigned[1] < 0) assigned[1] = idx;
+            }
+            for (int c = 0; c < 2; ++c) {
+                if (assigned[c] == running[c]) continue;
+                governor::ThreadLoad *off = running[c] >= 0 ? &tasks[running[c]].load : nullptr;
+                governor::ThreadLoad *on = assigned[c] >= 0 ? &tasks[assigned[c]].load : nullptr;
+                const uint32_t curKhz = prime.levels[curLevel].khz;
+                tr.contextSwitch(6 + unsigned(c), t, off, on, curKhz, maxKhz);
+                running[c] = assigned[c];
+                const uint32_t req = tr.domainDemandKhz(kPrimeMask, t, curKhz, maxKhz, maxKhz, 1);
+                const unsigned target = sd.clampLevel(scmi::slowestAtLeast(prime, req));
+                if (target != curLevel && sd.shouldUpdate(t)) {
+                    sd.commitFast(fc, prime, target, [t] { return t; });
+                }
+            }
+            if (t >= nextPoll) {
+                const uint32_t curKhz = prime.levels[curLevel].khz;
+                const uint32_t req = tr.domainDemandKhz(kPrimeMask, t, curKhz, maxKhz, maxKhz, 1);
+                sd.commitFast(fc, prime, sd.clampLevel(scmi::slowestAtLeast(prime, req)), [t] { return t; });
+                nextPoll += 100000ULL * kUs;
+            }
+            if (running[0] >= 0 || running[1] >= 0) {
+                const uint32_t khz = prime.levels[curLevel].khz;
+                if (t >= warmAt) {
+                    totalActiveTicks += kStep;
+                    if (khz >= 2841600u && khz <= 3321600u) activeTicks284To332 += kStep;
+                }
+                const double mc = khz / 1000.0 * (double(kStep) / double(kUs)) / 1e6;
+                for (int c = 0; c < 2; ++c) {
+                    if (running[c] >= 0) tasks[running[c]].leftMcycles -= mc;
+                }
+            }
+        }
+        CHECK(batches == 28 && totalActiveTicks > 0);
+        CHECK(activeTicks284To332 == 0);
+        for (const auto &task : tasks) CHECK(task.leftMcycles <= 0);
+    }
+}
+
 #include "registered_callbacks.inc"
 
 }  // namespace
@@ -650,5 +792,8 @@ int main()
     registered_callbacks::testDropWithoutIdleAndBackgroundFloorExclusion();
     testDelayedSecondDomainWrite();
     testIdleReleaseAndPeriodicDaemonWakeDropsToMinOpp();
+    testNewThreadQuantumRampAndPeriodicShortWorkers();
+    registered_callbacks::testShortBurstIdleDropWithoutStuckClock();
+    registered_callbacks::testUtilEstSleepPreemptionAndContention();
     return 0;
 }

@@ -85,8 +85,7 @@ Result run(std::vector<Thread> threads, Policy policy, double seconds)
       dom[d].levels[i].khz = kTable[d][i];
       dom[d].levels[i].key = i;
     }
-    sched[d].upRateLimitAbs = uint64_t(governor::upRateLimitUs(dom[d])) * kTicksPerUs;
-    sched[d].downRateLimitAbs = uint64_t(governor::downRateLimitUs(dom[d])) * kTicksPerUs;
+    sched[d].rateLimitAbs = uint64_t(governor::rateLimitUs(dom[d])) * kTicksPerUs;
     sched[d].nextLevel = policy == Policy::max ? 15u : 0u;
     sched[d].maxLevel = 15u;
   }
@@ -283,8 +282,7 @@ int main()
   }
   {
     governor::SchedutilDomain sd{};
-    sd.upRateLimitAbs = 100;
-    sd.downRateLimitAbs = 100;
+    sd.rateLimitAbs = 100;
     sd.maxLevel = 6;
     scmi::Domain dom{};
     dom.count = 16;

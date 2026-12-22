@@ -108,9 +108,9 @@ inline uint32_t moveToward(uint32_t util, uint32_t target, uint64_t f)
   return uint32_t(num >> kFracBits);
 }
 
-// Hardware rate limit matching Linux drivers/cpufreq/scmi-cpufreq.c + drivers/cpufreq/cpufreq.c
-// cpufreq_policy_transition_delay_us(): FC rate_limit if nonzero, else SCMI domain rate_limit_us
-// if nonzero, else 1.5x max-OPP transition latency (defaulting to CPUFREQ_DEFAULT_TRANSITION_LATENCY_NS = 1000 us).
+// Hardware rate limit matching Linux drivers/cpufreq/scmi-cpufreq.c:160-180, 302-309 + drivers/cpufreq/cpufreq.c:524-537
+// cpufreq_policy_transition_delay_us(), applied symmetrically as in kernel/sched/cpufreq_schedutil.c:72-73, 130-132, 809:
+// FC rate_limit if nonzero, else SCMI domain rate_limit_us if nonzero, else 1.5x max-OPP transition latency (default 1000 us).
 constexpr uint32_t kDefaultLatencyUs = 1000;
 inline uint32_t rateLimitUs(const scmi::Domain &dom, uint32_t fcRateLimitUs = 0)
 {
@@ -123,32 +123,39 @@ inline uint32_t rateLimitUs(const scmi::Domain &dom, uint32_t fcRateLimitUs = 0)
   return delayUs ? delayUs : kDefaultLatencyUs;
 }
 
-// Asymmetric schedutil rate limits (Linux kernel/sched/cpufreq_schedutil.c up/down_rate_limit_us):
-// 500 us ramp-up keeps burst/touch response immediate while cutting 45 us SCMI doorbell churn;
-// 5 ms ramp-down avoids inter-frame dips without holding idle background wakes above OPP0.
-constexpr uint32_t kMinUpRateLimitUs = 500;
-constexpr uint32_t kDownRateLimitUs = 5000;
-
-inline uint32_t upRateLimitUs(const scmi::Domain &dom, uint32_t fcRateLimitUs = 0)
-{
-  const uint32_t hw = rateLimitUs(dom, fcRateLimitUs);
-  return hw > kMinUpRateLimitUs ? hw : kMinUpRateLimitUs;
-}
-
-inline uint32_t downRateLimitUs(const scmi::Domain &dom, uint32_t fcRateLimitUs = 0)
-{
-  const uint32_t hw = rateLimitUs(dom, fcRateLimitUs);
-  return hw > kDownRateLimitUs ? hw : kDownRateLimitUs;
-}
+// Linux UTIL_EST parameters (include/linux/sched.h:530-531, kernel/sched/fair.c:5921) in kUtilOne units.
+constexpr unsigned kUtilEstWeightShift = 2;
+constexpr uint32_t kUtilAvgUnchanged = 0x80000000u;
+constexpr uint32_t kUtilEstMargin = kUtilOne / 100;
+constexpr uint32_t kPendingDequeue = 0x80000000u;
 
 // Kept in the thread's perfcontrol state (<= 64 B); only the core switching the thread touches it.
 struct ThreadLoad {
-  uint64_t stamp;    // last update; 0 before the first switch seen
-  uint32_t util;     // wall-clock PELT, kUtilOne = always running
-  uint32_t fiUtil;   // frequency-invariant PELT (kernel/sched/pelt.c), kUtilOne = 100% at max OPP
-  uint32_t fiEst;    // UTIL_EST EWMA of fiUtil (kernel/sched/fair.c util_est_update)
-  uint32_t pad;
+  uint64_t stamp;     // last update; 0 before the first switch seen
+  uint32_t util;      // wall-clock PELT, kUtilOne = always running
+  uint32_t fiUtil;    // frequency-invariant PELT (kernel/sched/pelt.c), kUtilOne = 100% at max OPP
+  uint32_t fiEst;     // UTIL_EST EWMA of fiUtil | kUtilAvgUnchanged (kernel/sched/fair.c util_est_update)
+  uint32_t runnable;  // runnable_avg PELT | kPendingDequeue (kernel/sched/pelt.c)
 };
+
+// Linux util_est_update (kernel/sched/fair.c:5923-5991): update EWMA on DEQUEUE_SLEEP when PELT changed
+// and runnable contention did not starve the task below runnable_avg - UTIL_EST_MARGIN.
+inline void updateUtilEst(ThreadLoad &t)
+{
+  uint32_t ewma = t.fiEst;
+  if (ewma & kUtilAvgUnchanged) return;
+  const uint32_t dequeued = t.fiUtil;
+  const uint32_t runnable = t.runnable & ~kPendingDequeue;
+  if (ewma <= dequeued) {
+    ewma = dequeued;
+  } else {
+    const uint32_t diff = ewma - dequeued;
+    if (diff >= kUtilEstMargin && (dequeued + kUtilEstMargin) >= runnable) {
+      ewma = ((ewma << kUtilEstWeightShift) - diff) >> kUtilEstWeightShift;
+    }
+  }
+  t.fiEst = ewma | kUtilAvgUnchanged;
+}
 
 // One core. slot/fiSlot = (stamp - base) << 12 | running << 11 | utilisation in kSlotOne units.
 struct CoreLoad {
@@ -191,7 +198,8 @@ class Tracker {
 
   // A switch on core `cpu` at `now`; nullptr for the idle thread.
   void contextSwitch(unsigned cpu, uint64_t now, ThreadLoad *off, ThreadLoad *on,
-                     uint32_t curKhz = 0, uint32_t maxKhz = 0, bool floorEligible = true)
+                     uint32_t curKhz = 0, uint32_t maxKhz = 0, bool floorEligible = true,
+                     uint64_t onRunnableWait = 0)
   {
     if (cpu >= kCores) return;
     CoreLoad &core = cores[cpu];
@@ -219,17 +227,17 @@ class Tracker {
     uint32_t leftWall = 0, leftFi = 0;
     if (off) {
       if (off->stamp && now > off->stamp) {
-        const uint64_t f = remains(now - off->stamp, halfLife);
+        const uint64_t dt = now - off->stamp;
+        const uint64_t f = remains(dt, halfLife);
+        const uint32_t prevFi = off->fiUtil;
+        const uint32_t run0 = off->runnable & ~kPendingDequeue;
         off->util = grow(off->util, kUtilOne, f);
         off->fiUtil = moveToward(off->fiUtil, scale, f);
+        off->runnable = moveToward(run0, scale, f);
+        if (off->fiUtil != prevFi || (halfLife && dt >= (halfLife >> 5))) off->fiEst &= ~kUtilAvgUnchanged;
       }
       off->stamp = now;
-      if (off->fiUtil >= off->fiEst) {
-        off->fiEst = off->fiUtil;
-      } else {
-        const uint32_t diff = off->fiEst - off->fiUtil;
-        if (diff >= kUtilOne / 100) off->fiEst -= diff >> 2;
-      }
+      off->runnable |= kPendingDequeue;
       leftWall = off->util >> 10;
       leftFi = off->fiUtil >> 10;
       const uint32_t peakWall = leftWall > rqWallSlot ? leftWall : rqWallSlot;
@@ -269,17 +277,43 @@ class Tracker {
     uint64_t fiSlot = since << 12 | idleFi;
     if (on) {
       core.lastIdleStamp = 0;
+      const bool pendingDequeue = (on->runnable & kPendingDequeue) != 0;
+      on->runnable &= ~kPendingDequeue;
       if (!on->stamp) {
-        // Linux post_init_entity_util_avg (kernel/sched/fair.c): new thread starts at half capacity.
-        on->util = kUtilOne / 2;
-        on->fiUtil = kUtilOne / 2;
+        // Linux post_init_entity_util_avg (kernel/sched/fair.c:1314-1315, 1332-1344): half of the core's
+        // remaining static capacity, with runnable_avg initialized to util_avg.
+        on->util = core.rqUtil < kUtilOne ? (kUtilOne - core.rqUtil) / 2 : 0u;
+        on->fiUtil = core.rqFiUtil < kUtilOne ? (kUtilOne - core.rqFiUtil) / 2 : 0u;
+        on->runnable = on->fiUtil;
+        on->fiEst = kUtilAvgUnchanged;
       } else if (now > on->stamp) {
-        const uint64_t f = remains(now - on->stamp, halfLife);
+        const uint64_t dt = now - on->stamp;
+        const uint64_t waitDt = onRunnableWait < dt ? onRunnableWait : dt;
+        const uint64_t sleepDt = dt - waitDt;
+        if (pendingDequeue && sleepDt > 0) updateUtilEst(*on);
+        const uint64_t f = remains(dt, halfLife);
         on->util = fade(on->util, f);
-        on->fiUtil = fade(on->fiUtil, f);
+        if (!waitDt) {
+          // Blocked sleep decay (__update_load_avg_blocked_se, kernel/sched/pelt.c:296-305) leaves kUtilAvgUnchanged intact.
+          on->fiUtil = fade(on->fiUtil, f);
+          on->runnable = fade(on->runnable, f);
+        } else if (!sleepDt) {
+          const uint32_t prevFi = on->fiUtil;
+          on->fiUtil = fade(on->fiUtil, f);
+          on->runnable = moveToward(on->runnable, scale, f);
+          if (on->fiUtil != prevFi || (halfLife && waitDt >= (halfLife >> 5))) on->fiEst &= ~kUtilAvgUnchanged;
+        } else {
+          const uint64_t fs = remains(sleepDt, halfLife);
+          const uint64_t fw = remains(waitDt, halfLife);
+          const uint32_t postSleepFi = fade(on->fiUtil, fs);
+          on->fiUtil = fade(on->fiUtil, f);
+          on->runnable = moveToward(fade(on->runnable, fs), scale, fw);
+          if (on->fiUtil != postSleepFi || (halfLife && waitDt >= (halfLife >> 5))) on->fiEst &= ~kUtilAvgUnchanged;
+        }
       }
       on->stamp = now;
-      const uint32_t activeFi = on->fiEst > on->fiUtil ? on->fiEst : on->fiUtil;
+      const uint32_t estFi = on->fiEst & ~kUtilAvgUnchanged;
+      const uint32_t activeFi = estFi > on->fiUtil ? estFi : on->fiUtil;
       const uint32_t inWallSlot = on->util >> 10;
       const uint32_t inFiSlot = activeFi >> 10;
       const uint32_t effWall = idleWall > inWallSlot ? idleWall : inWallSlot;
@@ -399,17 +433,15 @@ enum class FastRequest { Demand, RiseOnly, SetUnknown, Clamp };
 
 // Per-domain schedutil state shared between IRQ-disabled csw fast-switch and the 100 ms poll loop.
 struct SchedutilDomain {
-  uint64_t upRateLimitAbs = 0;
-  uint64_t downRateLimitAbs = 0;
+  uint64_t rateLimitAbs = 0;
   uint64_t lastUpdate = 0;
   uint32_t nextLevel = 0;
   uint32_t maxLevel = 0;   // atomic upper OPP ceiling (thermal / cap* / fixed* / mode 0/1)
 
-  bool shouldUpdate(uint64_t now, bool rising = true) const
+  bool shouldUpdate(uint64_t now) const
   {
     const uint64_t prev = __atomic_load_n(&lastUpdate, __ATOMIC_ACQUIRE);
-    const uint64_t limit = rising ? upRateLimitAbs : (downRateLimitAbs ? downRateLimitAbs : upRateLimitAbs);
-    return !prev || (now >= prev && now - prev >= limit);
+    return !prev || (now >= prev && now - prev >= rateLimitAbs);
   }
 
   unsigned clampLevel(unsigned target) const
@@ -426,10 +458,9 @@ struct SchedutilDomain {
   {
     target = clampLevel(target);
     const unsigned current = __atomic_load_n(&nextLevel, __ATOMIC_RELAXED);
-    const bool rising = target > current;
-    if ((request == FastRequest::RiseOnly && !rising) ||
+    if ((request == FastRequest::RiseOnly && target <= current) ||
         (request == FastRequest::Demand && target == current) ||
-        (request != FastRequest::Clamp && !shouldUpdate(clock(), rising)) ||
+        (request != FastRequest::Clamp && !shouldUpdate(clock())) ||
         !scmi::fastLevelSet(fc, dom, target)) return -1;
     __atomic_store_n(&lastUpdate, clock(), __ATOMIC_RELEASE);
     __atomic_store_n(&nextLevel, uint32_t(target), __ATOMIC_RELEASE);
