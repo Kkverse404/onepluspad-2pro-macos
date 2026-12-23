@@ -85,7 +85,7 @@ struct A830DcvsConfig {
     uint16_t lateBusyPermille=500;
     uint32_t lateHoldMs=100;
     uint32_t deadlineLeadMs=3;          /* Linux msm_fence: trigger boost this long before a display fence deadline */
-    uint32_t deadlineBoostHoldMs=50;    /* Linux msm_gpu_devfreq: hold the doubled clock and bus-max before handing back */
+    uint32_t deadlineBoostHoldMs=50;    /* Linux msm_gpu_devfreq: hold the boosted clock before handing back */
     uint32_t sustainKhz=734000;         /* the highest level a burst reaches; 0 = none (every level at once) */
     uint16_t sustainWindows=12;         /* saturated windows in a row at that level or above for one level more */
     uint32_t underrunHoldMs=10000;      /* bus-max and the raised host floor end after this long without growth */
@@ -150,8 +150,8 @@ public:
     void noteVsync();                   /* a display TE */
     void noteLateFrame(uint32_t lateUs);/* a swap after its target TE */
     /* Display fence deadline (Linux msm dma_fence_set_deadline -> msm_devfreq_boost): non-blocking, lock-free.
-     * If `fence` has not retired by `deadlineNs - deadlineLeadMs`, double the clock and raise bus to bus-max for
-     * `deadlineBoostHoldMs`, then hand back to normal DCVS. */
+     * If `fence` has not retired by `deadlineNs - deadlineLeadMs`, boost the clock (capped at max(policy, touchBoostKhz)
+     * until a confirmed miss) with the target OPP's nominal bus (a6xx_gmu_set_freq) for `deadlineBoostHoldMs`, then hand back. */
     void noteFenceDeadline(uint32_t fence,uint64_t deadlineNs);
     void setDeadlineBoostEnabled(bool enabled);
     bool deadlineBoostEnabled() const {return __atomic_load_n(&deadlineBoostEnabled_,__ATOMIC_ACQUIRE)!=0;}
@@ -193,10 +193,11 @@ public:
 
 private:
     void window(uint64_t now);
-    uint8_t decide(uint64_t now,uint32_t busyPermille,bool active);
+    uint8_t decide(uint64_t now,uint32_t busyPermille,uint64_t workKhz,bool active);
+    void flushBusySegment();
     void steer(uint64_t now);
     uint8_t wanted(uint64_t now) const;   /* governor level with the running boosts, under the ceilings */
-    uint8_t wantedLevel(uint64_t now,bool includeWake) const;
+    uint8_t wantedLevel(uint64_t now,bool includeWake,bool includeDeadline=true) const;
     void vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille);
     uint8_t fixedLevel() const;
     void updateWakeTargets();
@@ -226,7 +227,7 @@ private:
     uint32_t refusedWindow_=0;
     uint32_t published_=0;                    /* adreno830_thermal_state: deci-C (int16) | A830Thermal* flags << 16 */
     /* busy sampling */
-    uint64_t lastTicks_=0,lastSample_=0;
+    uint64_t lastTicks_=0,lastSample_=0,winBusyNs_=0,winWorkKhzNs_=0;
     bool haveSample_=false;
     /* policy state */
     uint8_t policy_=0;                  /* governor level before boosts */
@@ -257,16 +258,23 @@ private:
     uint64_t underrunAt_=0;
     bool busMax_=false,floorRaised_=false;
     /* fence deadline boost (Linux msm dma_fence_set_deadline -> msm_devfreq_boost) */
-    struct DeadlineInboxSlot {uint32_t state;uint32_t fence;uint64_t triggerNs;};
-    struct DeadlineEntry {uint32_t fence;uint64_t triggerNs;bool active;};
+    struct DeadlineInboxSlot {uint32_t state;uint32_t fence;uint64_t deadlineNs;};
+    struct DeadlineEntry {uint32_t fence;uint64_t deadlineNs;bool active;};
     static constexpr unsigned kDeadlineInboxSize=8;
     static constexpr unsigned kDeadlinePendingMax=4;
     DeadlineInboxSlot deadlineInbox_[kDeadlineInboxSize]={};
     DeadlineEntry deadlines_[kDeadlinePendingMax]={};
     uint32_t deadlineBoostEnabled_=1;
+    uint32_t deadlinePreemptReset_=0;
     uint64_t deadlineBoostUntil_=0;
+    uint64_t deadlineBoostDeadlineNs_=0;
+    uint32_t deadlineBoostFence_=0;
     uint8_t deadlineBoostLevel_=0;
+    uint8_t deadlineBoostPrePolicy_=0;
     bool deadlineBoostActive_=false;
+    bool deadlineBoostChecked_=false;
+    bool deadlineBoostMissed_=false;
+    bool deadlinePreempt_=true;
 };
 
 extern "C" {

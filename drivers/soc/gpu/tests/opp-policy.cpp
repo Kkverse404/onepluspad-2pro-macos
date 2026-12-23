@@ -50,7 +50,7 @@ static void testDeadlineBoost()
     dcvs.serviceTick(gEnv.now);
     CHECK(dcvs.level()==2 && dcvs.bus()==2 && dcvs.stats().deadlineBoosts==0);
 
-    // 2. Fence still unretired at deadline - 3 ms: clock doubles (222 -> 525 MHz, level 6) and bus rises to bus_max (6).
+    // 2. Fence still unretired at deadline - 3 ms: clock doubles (222 -> 525 MHz, level 6) and bus follows busOf(level) (4).
     gOps.lastSubmitted=11;gOps.retired=10;
     dcvs.noteSubmit();
     const uint64_t startNs=gEnv.now;
@@ -62,18 +62,20 @@ static void testDeadlineBoost()
     next=dcvs.serviceTick(gEnv.now);
     CHECK(dcvs.stats().deadlineBoosts==1);
     CHECK(dcvs.level()==6 && dcvs.khz(dcvs.level())==525000);
-    CHECK(dcvs.bus()==bins[2][5].bus_max && dcvs.bus()==6);
-    CHECK(dcvs.bus()>bins[2][5].bus);
+    CHECK(dcvs.bus()==dcvs.busOf(6) && dcvs.bus()==bins[2][5].bus && dcvs.bus()==4);
 
-    // 3. Consecutive missed deadline while boosted doubles again (525 -> 1050 MHz, level 13, bus_max 11), then clamps at ceiling (1100 MHz).
-    gOps.lastSubmitted=12;gOps.retired=11;
+    // 3. Consecutive confirmed missed deadlines while boosted double again (525 -> 1050 MHz, level 13, bus 11),
+    //    then clamp at ceiling (1100 MHz): advance past prior fence's deadlineNs while it is still unretired.
+    gEnv.now=startNs+8*Ms;
+    gOps.lastSubmitted=12;
     dcvs.noteSubmit();
-    dcvs.noteFenceDeadline(12,gEnv.now+2*Ms);   // already within 3 ms lead -> immediate trigger
+    dcvs.noteFenceDeadline(12,gEnv.now+2*Ms);   // prior fence 11 missed at startNs+8 ms; fence 12 inside 3 ms lead
     dcvs.serviceTick(gEnv.now);
     CHECK(dcvs.stats().deadlineBoosts==2);
     CHECK(dcvs.level()==13 && dcvs.khz(dcvs.level())==1050000 && dcvs.bus()==11);
-    gOps.lastSubmitted=13;gOps.retired=12;
-    dcvs.noteFenceDeadline(13,gEnv.now+1*Ms);
+    gEnv.now=startNs+10*Ms;
+    gOps.lastSubmitted=13;gOps.retired=11;
+    dcvs.noteFenceDeadline(13,gEnv.now+1*Ms);   // prior fence 12 still unretired past startNs+10 ms
     dcvs.serviceTick(gEnv.now);
     CHECK(dcvs.level()==14 && dcvs.khz(dcvs.level())==1100000 && dcvs.bus()==11);
 
@@ -100,7 +102,7 @@ static void testDeadlineBoost()
     CHECK(dcvs.stats().deadlineBoosts==0 && dcvs.level()==2 && next==t0+12*Ms);
     gEnv.now=t0+12*Ms;
     dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.stats().deadlineBoosts==1 && dcvs.level()==6 && dcvs.bus()==6);
+    CHECK(dcvs.stats().deadlineBoosts==1 && dcvs.level()==6 && dcvs.bus()==4);
 
     // 6. 32-bit wrap-around fence comparison.
     initBin2(power,recovery,dcvs,c);
@@ -117,10 +119,12 @@ static void testDeadlineBoost()
     CHECK(dcvs.stats().deadlineBoosts==1);
 
     // 7. Runtime toggle (machdep.sm8750_gpu_deadline_boost): 0 cancels active boost at once and blocks new deadlines.
+    initBin2(power,recovery,dcvs,c);
+    dcvs.serviceTick(gEnv.now);
     gOps.lastSubmitted=2;gOps.retired=1;
     dcvs.noteFenceDeadline(2,gEnv.now+1*Ms);
     dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.deadlineBoostActive(gEnv.now) && dcvs.level()==6 && dcvs.bus()==6);
+    CHECK(dcvs.deadlineBoostActive(gEnv.now) && dcvs.level()==6 && dcvs.bus()==4);
     CHECK(adreno830_dcvs_deadline_boost_enabled()==1);
     adreno830_dcvs_set_deadline_boost(0);
     CHECK(adreno830_dcvs_deadline_boost_enabled()==0);
@@ -167,13 +171,15 @@ static void testDeadlineBoost()
     dcvs.serviceTick(gEnv.now);
     CHECK(dcvs.stats().deadlineBoosts==1);
     CHECK(dcvs.khz(dcvs.level())==342000);   // 2x floor (160 -> 342 MHz), not ratcheted above wakeBoost
-    gOps.lastSubmitted=41;gOps.retired=40;
+    gEnv.now+=1*Ms;   // advance past fence 40's deadlineNs while fence 40 is still unretired
+    gOps.lastSubmitted=41;
     dcvs.noteFenceDeadline(41,gEnv.now+1*Ms);
     dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.stats().deadlineBoosts==2 && dcvs.khz(dcvs.level())==734000);   // consecutive miss still escalates
+    CHECK(dcvs.stats().deadlineBoosts==2 && dcvs.khz(dcvs.level())==734000);   // consecutive confirmed miss still escalates
 
-    // 10. Interactive touchBoost (734 MHz) and explicit requestBoost (734 MHz) MUST remain in baseLevel
-    //     so the first missed frame escalates immediately to ceiling (1100 MHz).
+    // 10. Interactive touchBoost (734 MHz) and explicit requestBoost (734 MHz): speculative 3 ms pre-VSync trigger
+    //     caps at touchBoostKhz (734 MHz, g9) + nominal bus 8, while a confirmed miss (now >= deadlineNs) keeps them
+    //     in baseLevel and immediately escalates to ceiling (1100 MHz, g14) + bus 11.
     initBin2(power,recovery,dcvs,wc);
     for(unsigned i=0;i<10;++i) {
         gEnv.now+=16*Ms;
@@ -182,11 +188,16 @@ static void testDeadlineBoost()
     CHECK(dcvs.level()==1 && dcvs.policyLevel()==1);
     sm8750_gpu_input_boost();
     dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.khz(dcvs.level())==734000);
+    CHECK(dcvs.khz(dcvs.level())==734000 && dcvs.bus()==8);
     gOps.lastSubmitted=50;gOps.retired=49;
-    dcvs.noteFenceDeadline(50,gEnv.now+1*Ms);
+    const uint64_t d50=gEnv.now+1*Ms;
+    dcvs.noteFenceDeadline(50,d50);
     dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.stats().deadlineBoosts==1 && dcvs.khz(dcvs.level())==1100000);
+    CHECK(dcvs.stats().deadlineBoosts==1 && dcvs.khz(dcvs.level())==734000 && dcvs.bus()==8);
+    // Still unretired at now == deadlineNs: confirmed miss immediately escalates to 1100 MHz + bus 11.
+    gEnv.now=d50;
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.stats().deadlineBoosts==2 && dcvs.khz(dcvs.level())==1100000 && dcvs.bus()==11);
 
     initBin2(power,recovery,dcvs,wc);
     for(unsigned i=0;i<10;++i) {
@@ -195,11 +206,11 @@ static void testDeadlineBoost()
     }
     dcvs.requestBoost(734000,300);
     dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.khz(dcvs.level())==734000);
+    CHECK(dcvs.khz(dcvs.level())==734000 && dcvs.bus()==8);
     gOps.lastSubmitted=60;gOps.retired=59;
-    dcvs.noteFenceDeadline(60,gEnv.now+1*Ms);
+    dcvs.noteFenceDeadline(60,gEnv.now);   // confirmed miss (now >= deadlineNs)
     dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.stats().deadlineBoosts==1 && dcvs.khz(dcvs.level())==1100000);
+    CHECK(dcvs.stats().deadlineBoosts==1 && dcvs.khz(dcvs.level())==1100000 && dcvs.bus()==11);
 }
 
 static void testIdleExitWindow()
@@ -518,8 +529,397 @@ static void testInputPrewakeAndBoost()
     adreno830_dcvs_set_ceiling(0);
 }
 
+
+static void testDeadlineBoostCoalesceAndVerify()
+{
+    constexpr uint64_t Ms=1000000ull;
+
+    // 1. Same-VSync coalescing (Linux msm_fence.c:142-158): two unretired fences targeting the same deadlineNs
+    //    inside the 3 ms lead trigger only 1 boost (no 222 -> 525 -> 1050 MHz double-ratchet inside 1 VSync).
+    {
+        A830DcvsConfig c;
+        c.acd=true;c.sustainKhz=0;c.initialLevel=2;c.initialBus=2;c.wakeBoostKhz=0;
+        A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
+        initBin2(power,recovery,dcvs,c);
+        dcvs.serviceTick(gEnv.now);
+        CHECK(dcvs.level()==2 && dcvs.khz(dcvs.level())==222000);
+
+        const uint64_t vsyncDeadline=gEnv.now+8*Ms;
+        gOps.lastSubmitted=10;gOps.retired=9;
+        dcvs.noteSubmit();
+        dcvs.noteFenceDeadline(10,vsyncDeadline);
+        gEnv.now=vsyncDeadline-2*Ms;
+        dcvs.serviceTick(gEnv.now);
+        CHECK(dcvs.stats().deadlineBoosts==1 && dcvs.level()==6 && dcvs.khz(dcvs.level())==525000);
+
+        // Second unretired fence on the same VSync deadline arrives 500 us later: must coalesce, not double to 1050 MHz.
+        gOps.lastSubmitted=11;
+        dcvs.noteSubmit();
+        gEnv.now+=500000ull;
+        dcvs.noteFenceDeadline(11,vsyncDeadline);
+        dcvs.serviceTick(gEnv.now);
+        CHECK(dcvs.stats().deadlineBoosts==1 && dcvs.level()==6 && dcvs.khz(dcvs.level())==525000);
+    }
+
+    // 2. Mid-window mixed-clock attribution + continuous light 120 Hz stream reproducer:
+    //    2a. Pre-boost busy ticks at 525 MHz followed by a mid-window jump to 1050 MHz must NOT be re-attributed to
+    //        1050 MHz on window close (unfixed demand = 1050 * 437 / 750 = 612 MHz -> phantom policy_ bump to g7/g8;
+    //        true cycle-weighted demand = (6*525 + 1*1050) / 16 / 0.75 = 350 MHz <= 525 MHz -> policy_ stays g6).
+    {
+        A830DcvsConfig c;
+        c.acd=true;c.sustainKhz=0;c.initialLevel=6;c.initialBus=4;c.wakeBoostKhz=0;c.touchBoostKhz=734000;
+        A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
+        initBin2(power,recovery,dcvs,c);
+        dcvs.serviceTick(gEnv.now);
+        CHECK(dcvs.policyLevel()==6 && dcvs.level()==6 && dcvs.khz(dcvs.level())==525000);
+
+        // First half of 16 ms window: 6 ms busy at 525 MHz, then mid-window jump to 1050 MHz.
+        gEnv.now+=8*Ms;
+        gHw.busyTicks+=uint64_t(A830_XO_HZ)*6000/1000000ull;
+        dcvs.noteSubmit();
+        dcvs.requestBoost(1050000,50);
+        dcvs.serviceTick(gEnv.now);
+        CHECK(dcvs.level()==13 && dcvs.khz(dcvs.level())==1050000);
+
+        // Second half of 16 ms window: 1 ms busy at 1050 MHz, then window closes.
+        gEnv.now+=8*Ms;
+        gHw.busyTicks+=uint64_t(A830_XO_HZ)*1000/1000000ull;
+        dcvs.noteSubmit();
+        dcvs.serviceTick(gEnv.now);
+        CHECK(dcvs.policyLevel()==6 && dcvs.khz(dcvs.policyLevel())==525000);
+    }
+
+    //    2b. Continuous light 120 Hz stream with real pre-boost busyTicks before the mid-window jump: 60 frames at 8 ms
+    //        cadence, ~330 MHz work per frame, armed 2.8 ms before deadline and retiring 1.3 ms before deadline.
+    //        Post-fix never hits g13/g14, never suffers a phantom policy_ bump, exits after 1 validation hold,
+    //        and settles at policy_ (525 MHz, bus 4) with deadlineBoosts == 1.
+    {
+        A830DcvsConfig c;
+        c.acd=true;c.sustainKhz=0;c.initialLevel=6;c.initialBus=4;c.wakeBoostKhz=0;c.touchBoostKhz=734000;
+        A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
+        initBin2(power,recovery,dcvs,c);
+        dcvs.serviceTick(gEnv.now);
+        CHECK(dcvs.level()==6 && dcvs.khz(dcvs.level())==525000);
+
+        uint32_t seq=100;
+        gOps.retired=seq;gOps.lastSubmitted=seq;
+        unsigned g14Frames=0,g13Frames=0;
+        for(unsigned frame=0;frame<60;++frame) {
+            const uint64_t frameStart=gEnv.now;
+            const uint64_t frameEnd=frameStart+8*Ms;
+            // Real pre-boost work at current clock before swap/deadline trigger (75% of 330 MHz*8ms = 1980 MHz*ms).
+            const uint32_t preKhz=dcvs.khz(dcvs.level());
+            const uint64_t preWorkKhzUs=uint64_t(8000)*330000*3/4;
+            const uint64_t preBusyUs=preWorkKhzUs/(preKhz?preKhz:160000);
+            gHw.busyTicks+=uint64_t(A830_XO_HZ)*preBusyUs/1000000ull;
+
+            // Submit & arm deadline 2.8 ms before frameEnd (inside 3 ms lead, matching WindowServer swap phase).
+            gEnv.now=frameEnd-2800000ull;
+            gOps.lastSubmitted=++seq;
+            dcvs.noteSubmit();
+            dcvs.noteFenceDeadline(seq,frameEnd);
+            dcvs.serviceTick(gEnv.now);
+
+            // Remaining 25% of frame work runs at post-boost clock; retires 1.3 ms before deadline.
+            const uint32_t postKhz=dcvs.khz(dcvs.level());
+            const uint64_t postWorkKhzUs=uint64_t(8000)*330000/4;
+            const uint64_t postBusyUs=postWorkKhzUs/(postKhz?postKhz:160000);
+            gHw.busyTicks+=uint64_t(A830_XO_HZ)*postBusyUs/1000000ull;
+            gEnv.now=frameEnd-1300000ull;
+            gOps.retired=seq;
+            dcvs.serviceTick(gEnv.now);
+            if(dcvs.level()==14)++g14Frames;
+            if(dcvs.level()==13)++g13Frames;
+
+            gEnv.now=frameEnd;
+            dcvs.serviceTick(gEnv.now);
+        }
+        CHECK(g14Frames==0 && g13Frames==0);
+        CHECK(dcvs.stats().deadlineBoosts==1);
+        CHECK(!dcvs.deadlineBoostActive(gEnv.now));
+        CHECK(dcvs.policyLevel()==6 && dcvs.level()==6 && dcvs.khz(dcvs.level())==525000 && dcvs.bus()==4);
+    }
+
+    // 3. Heavy ~600 MHz 120 Hz + confirmed-miss wake from !deadlinePreempt_:
+    //    speculative boost caps at touchBoostKhz (734 MHz, g9), decide() climbs policy_ >= 832 MHz,
+    //    steady 120 Hz converges without locking 1100 MHz, and a sudden real miss at now >= deadlineNs while
+    //    !deadlinePreempt_ immediately boosts to 1100 MHz and restores 3 ms pre-VSync lead.
+    {
+        A830DcvsConfig c;
+        c.acd=true;c.sustainKhz=0;c.initialLevel=6;c.initialBus=4;c.wakeBoostKhz=0;c.touchBoostKhz=734000;
+        A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
+        initBin2(power,recovery,dcvs,c);
+        dcvs.serviceTick(gEnv.now);
+        CHECK(dcvs.policyLevel()==6 && dcvs.khz(dcvs.level())==525000);
+
+        uint32_t seq=200;
+        gOps.retired=seq;gOps.lastSubmitted=seq;
+        bool sawSpecCap734=false;
+        for(unsigned frame=0;frame<40;++frame) {
+            const uint64_t frameEnd=gEnv.now+8*Ms;
+            gEnv.now=frameEnd-2800000ull;
+            gOps.lastSubmitted=++seq;
+            dcvs.noteSubmit();
+            dcvs.noteFenceDeadline(seq,frameEnd);
+            dcvs.serviceTick(gEnv.now);
+            if(frame==0) {
+                CHECK(dcvs.khz(dcvs.level())==734000 && dcvs.bus()==8);
+                sawSpecCap734=true;
+            }
+            const uint32_t curKhz=dcvs.khz(dcvs.level());
+            uint64_t busyUs=uint64_t(8000)*600000/(curKhz?curKhz:160000);
+            if(busyUs>7500)busyUs=7500;
+            gHw.busyTicks+=uint64_t(A830_XO_HZ)*busyUs/1000000ull;
+            gEnv.now=frameEnd-1000000ull;
+            gOps.retired=seq;
+            dcvs.serviceTick(gEnv.now);
+            gEnv.now=frameEnd;
+            dcvs.serviceTick(gEnv.now);
+        }
+        CHECK(sawSpecCap734);
+        CHECK(dcvs.policyLevel()>=10 && dcvs.khz(dcvs.policyLevel())>=832000);
+        CHECK(!dcvs.deadlineBoostActive(gEnv.now) && dcvs.level()==dcvs.policyLevel() && dcvs.level()<14);
+
+        // Now !deadlinePreempt_: arm a frame 2.8 ms before deadline (must NOT speculatively fire yet), then let it
+        // actually miss at now == deadlineNs -> immediately boosts to 1100 MHz (level 14) and restores lead!
+        const uint32_t boostsBeforeMiss=dcvs.stats().deadlineBoosts;
+        const uint64_t missDeadline=gEnv.now+8*Ms;
+        gEnv.now=missDeadline-2800000ull;
+        gOps.lastSubmitted=++seq;
+        dcvs.noteSubmit();
+        dcvs.noteFenceDeadline(seq,missDeadline);
+        uint64_t next=dcvs.serviceTick(gEnv.now);
+        CHECK(dcvs.stats().deadlineBoosts==boostsBeforeMiss && !dcvs.deadlineBoostActive(gEnv.now));
+        CHECK(next<=missDeadline);
+        // Actual miss at missDeadline (fence still unretired).
+        gEnv.now=missDeadline;
+        dcvs.serviceTick(gEnv.now);
+        CHECK(dcvs.stats().deadlineBoosts==boostsBeforeMiss+1);
+        CHECK(dcvs.deadlineBoostActive(gEnv.now) && dcvs.level()==14 && dcvs.khz(dcvs.level())==1100000);
+        // Let fence retire and 50 ms hold expire: deadlinePreempt_ must remain restored (because the boost caught a real miss).
+        gOps.retired=seq;
+        gEnv.now+=50*Ms;
+        dcvs.serviceTick(gEnv.now);
+        CHECK(!dcvs.deadlineBoostActive(gEnv.now));
+        // Next frame armed 2.8 ms before deadline fires immediately again (3 ms lead restored).
+        const uint64_t afterDeadline=gEnv.now+2800000ull;
+        gOps.lastSubmitted=++seq;
+        dcvs.noteSubmit();
+        dcvs.noteFenceDeadline(seq,afterDeadline);
+        dcvs.serviceTick(gEnv.now);
+        CHECK(dcvs.stats().deadlineBoosts==boostsBeforeMiss+2 && dcvs.deadlineBoostActive(gEnv.now));
+    }
+
+    // 4. Idle (64 ms) and new-touch (sm8750_gpu_input_boost) restoration of 3 ms pre-VSync lead while !deadlinePreempt_,
+    //    without a second touch sample inside an active 300 ms hold re-enabling speculative thrashing.
+    {
+        auto reachSuppressed=[&](A830PowerState &power,A830Recovery &recovery,A830Dcvs &dcvs,uint32_t &seq) {
+            A830DcvsConfig c;
+            c.acd=true;c.sustainKhz=0;c.initialLevel=6;c.initialBus=4;c.wakeBoostKhz=0;
+            c.touchBoostKhz=734000;c.touchHoldMs=300;
+            initBin2(power,recovery,dcvs,c);
+            dcvs.serviceTick(gEnv.now);
+            seq=300;gOps.retired=seq;gOps.lastSubmitted=seq;
+            for(unsigned frame=0;frame<12;++frame) {
+                const uint64_t frameEnd=gEnv.now+8*Ms;
+                gEnv.now=frameEnd-2800000ull;
+                gOps.lastSubmitted=++seq;
+                dcvs.noteSubmit();
+                dcvs.noteFenceDeadline(seq,frameEnd);
+                dcvs.serviceTick(gEnv.now);
+                const uint32_t curKhz=dcvs.khz(dcvs.level());
+                const uint64_t busyUs=uint64_t(8000)*330000/(curKhz?curKhz:160000);
+                gHw.busyTicks+=uint64_t(A830_XO_HZ)*busyUs/1000000ull;
+                gEnv.now=frameEnd-1300000ull;
+                gOps.retired=seq;
+                dcvs.serviceTick(gEnv.now);
+                gEnv.now=frameEnd;
+                dcvs.serviceTick(gEnv.now);
+            }
+            CHECK(dcvs.stats().deadlineBoosts==1 && !dcvs.deadlineBoostActive(gEnv.now));
+        };
+
+        // 4a. Idle restoration: 64 ms quiet -> idle_ = true -> restores 3 ms pre-VSync trigger on next frame.
+        {
+            A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
+            uint32_t seq=0;
+            reachSuppressed(power,recovery,dcvs,seq);
+            for(unsigned i=0;i<6;++i) {gEnv.now+=16*Ms;dcvs.serviceTick(gEnv.now);}
+            CHECK(dcvs.isIdle());
+            gOps.lastSubmitted=++seq;
+            dcvs.noteSubmit();
+            dcvs.noteFenceDeadline(seq,gEnv.now+2*Ms);
+            dcvs.serviceTick(gEnv.now);
+            CHECK(dcvs.stats().deadlineBoosts==2 && dcvs.deadlineBoostActive(gEnv.now));
+        }
+
+        // 4b. New-touch restoration vs mid-hold drag suppression:
+        //     - A new touch burst (now >= touchUntil_) restores 3 ms lead;
+        //     - Once that boost expires cleanly without a miss (!deadlinePreempt_), a second touch sample inside
+        //       the same 300 ms touchHoldMs window does NOT re-enable speculative thrashing.
+        {
+            A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
+            uint32_t seq=0;
+            reachSuppressed(power,recovery,dcvs,seq);
+            sm8750_gpu_input_boost();
+            dcvs.serviceTick(gEnv.now);
+            gOps.lastSubmitted=++seq;
+            dcvs.noteSubmit();
+            dcvs.noteFenceDeadline(seq,gEnv.now+2*Ms);
+            dcvs.serviceTick(gEnv.now);
+            CHECK(dcvs.stats().deadlineBoosts==2 && dcvs.deadlineBoostActive(gEnv.now));
+
+            // Retire on time and let 50 ms boost expire while still inside the 300 ms touch hold.
+            gOps.retired=seq;
+            for(unsigned i=0;i<8;++i) {
+                const uint64_t frameEnd=gEnv.now+8*Ms;
+                gEnv.now=frameEnd-2800000ull;
+                gOps.lastSubmitted=++seq;
+                dcvs.noteSubmit();
+                dcvs.noteFenceDeadline(seq,frameEnd);
+                dcvs.serviceTick(gEnv.now);
+                gEnv.now=frameEnd-1300000ull;
+                gOps.retired=seq;
+                dcvs.serviceTick(gEnv.now);
+                gEnv.now=frameEnd;
+                dcvs.serviceTick(gEnv.now);
+            }
+            CHECK(!dcvs.deadlineBoostActive(gEnv.now) && dcvs.stats().deadlineBoosts==2);
+
+            // Second touch event INSIDE the active 300 ms touch hold: must NOT re-arm speculative 3 ms lead!
+            sm8750_gpu_input_boost();
+            dcvs.serviceTick(gEnv.now);
+            gOps.lastSubmitted=++seq;
+            dcvs.noteSubmit();
+            dcvs.noteFenceDeadline(seq,gEnv.now+2*Ms);
+            dcvs.serviceTick(gEnv.now);
+            CHECK(dcvs.stats().deadlineBoosts==2 && !dcvs.deadlineBoostActive(gEnv.now));
+        }
+    }
+
+    // 5. Speculative cap decoupled from decide() (production sustainKhz = 0, touchBoostKhz = 734 MHz):
+    //    speculative 3 ms triggers cap at max(policy_, touchBoostKhz) (734 MHz, g9) + nominal bus 8 even with touchBoost
+    //    active; confirmed misses (now >= deadlineNs) immediately escalate to 1100 MHz (g14) + bus 11; heavy 750-920 MHz
+    //    120 Hz rescue and 97% compute ramp reach 1100 MHz quickly with zero g9 <-> g14 stutter loop.
+    {
+        A830DcvsConfig c;
+        c.acd=true;c.sustainKhz=0;c.initialLevel=6;c.initialBus=4;c.wakeBoostKhz=0;
+        c.touchBoostKhz=734000;c.touchHoldMs=300;
+        A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
+        initBin2(power,recovery,dcvs,c);
+        dcvs.serviceTick(gEnv.now);
+        CHECK(dcvs.level()==6 && dcvs.khz(dcvs.level())==525000 && dcvs.bus()==4);
+
+        // 5a. Speculative 3 ms trigger from 525 MHz (even with 734 MHz touchBoost active): capped at touchBoostKhz (734 MHz, g9)
+        //     with nominal busOf(9) == 8 (not bus_max 10 or 11).
+        sm8750_gpu_input_boost();
+        dcvs.serviceTick(gEnv.now);
+        CHECK(dcvs.level()==9 && dcvs.khz(dcvs.level())==734000 && dcvs.bus()==8);
+
+        uint32_t seq=500;
+        gOps.retired=seq;gOps.lastSubmitted=++seq;
+        dcvs.noteSubmit();
+        const uint64_t d1=gEnv.now+8*Ms;
+        dcvs.noteFenceDeadline(seq,d1);
+        gEnv.now=d1-2*Ms;
+        dcvs.serviceTick(gEnv.now);
+        CHECK(dcvs.stats().deadlineBoosts==1 && dcvs.deadlineBoostActive(gEnv.now));
+        CHECK(dcvs.level()==9 && dcvs.khz(dcvs.level())==734000);
+        CHECK(dcvs.bus()==bins[2][8].bus && dcvs.bus()==8);
+
+        // 5b. Confirmed miss (fence still unretired at now >= deadlineNs): immediately breaks past speculative cap
+        //     to 1100 MHz (g14) + bus 11.
+        gEnv.now=d1;
+        gOps.lastSubmitted=++seq;
+        dcvs.noteSubmit();
+        dcvs.noteFenceDeadline(seq,d1+2*Ms);
+        dcvs.serviceTick(gEnv.now);
+        CHECK(dcvs.stats().deadlineBoosts==2);
+        CHECK(dcvs.level()==14 && dcvs.khz(dcvs.level())==1100000 && dcvs.bus()==11);
+
+        // 5c. Heavy 780 MHz and 920 MHz 120 Hz rescue (120 VSyncs = 1 s each): must climb policy_ past g9 to 1100 MHz
+        //     with zero g9 <-> g14 stutter loop (drops <= 3, deadlineBoosts <= 4, sustainHolds == 0).
+        const uint32_t heavyLoadsKhz[]={780000,920000};
+        for(const uint32_t loadKhz:heavyLoadsKhz) {
+            initBin2(power,recovery,dcvs,c);
+            dcvs.serviceTick(gEnv.now);
+            uint32_t hseq=600;
+            gOps.retired=hseq;gOps.lastSubmitted=hseq;
+            unsigned drops=0;
+            constexpr uint64_t FrameUs=8333;
+            for(unsigned frame=0;frame<120;++frame) {
+                const uint64_t frameStart=gEnv.now;
+                const uint64_t frameEnd=frameStart+FrameUs*1000ull;
+                const uint64_t triggerAt=frameEnd-2800000ull;
+                const uint64_t preSpanUs=(triggerAt-frameStart)/1000ull;
+                uint64_t remWorkKhzUs=FrameUs*uint64_t(loadKhz);
+
+                // Phase 1: work before 2.8 ms speculative trigger at current clock.
+                const uint32_t preKhz=dcvs.khz(dcvs.level());
+                const uint64_t preCapWork=preSpanUs*uint64_t(preKhz);
+                const uint64_t preDoneWork=remWorkKhzUs<preCapWork?remWorkKhzUs:preCapWork;
+                const uint64_t preBusyUs=preDoneWork/preKhz;
+                remWorkKhzUs-=preDoneWork;
+                gHw.busyTicks+=uint64_t(A830_XO_HZ)*preBusyUs/1000000ull;
+
+                gEnv.now=triggerAt;
+                gOps.lastSubmitted=++hseq;
+                dcvs.noteSubmit();
+                dcvs.noteFenceDeadline(hseq,frameEnd);
+                dcvs.serviceTick(gEnv.now);
+
+                // Phase 2: remaining work between triggerAt and frameEnd at post-trigger clock.
+                const uint32_t postKhz=dcvs.khz(dcvs.level());
+                const uint64_t postSpanUs=(frameEnd-triggerAt)/1000ull;
+                const uint64_t postCapWork=postSpanUs*uint64_t(postKhz);
+                if(remWorkKhzUs<=postCapWork) {
+                    const uint64_t postBusyUs=remWorkKhzUs/postKhz;
+                    gHw.busyTicks+=uint64_t(A830_XO_HZ)*postBusyUs/1000000ull;
+                    gEnv.now=triggerAt+postBusyUs*1000ull;
+                    gOps.retired=hseq;
+                    dcvs.serviceTick(gEnv.now);
+                    gEnv.now=frameEnd;
+                    dcvs.serviceTick(gEnv.now);
+                } else {
+                    // Genuine deadline miss: fence is still unretired at now == frameEnd.
+                    ++drops;
+                    gHw.busyTicks+=uint64_t(A830_XO_HZ)*postSpanUs/1000000ull;
+                    gEnv.now=frameEnd;
+                    dcvs.serviceTick(gEnv.now);
+                    gOps.retired=hseq;
+                }
+            }
+            CHECK(drops<=3);
+            CHECK(dcvs.stats().sustainHolds==0);
+            CHECK(dcvs.stats().deadlineBoosts<=4);
+            CHECK(!dcvs.deadlineBoostActive(gEnv.now));
+            const uint8_t minLevel=loadKhz>=800000?14:13;
+            const uint32_t minKhz=loadKhz>=800000?1100000u:1050000u;
+            CHECK(dcvs.policyLevel()>=minLevel && dcvs.level()==dcvs.policyLevel());
+            CHECK(dcvs.khz(dcvs.level())>=minKhz && dcvs.bus()==11);
+        }
+
+        // 5d. Sustained 97% heavy compute ramp under production sustainKhz = 0 reaches 1100 MHz (g14) + bus 11
+        //     within 6 windows (<= 96 ms, vs 61 windows / 976 ms when sustainKhz=734000 was enabled).
+        initBin2(power,recovery,dcvs,c);
+        dcvs.serviceTick(gEnv.now);
+        unsigned reachedWin=0;
+        for(unsigned w=1;w<=20;++w) {
+            gEnv.now+=16*Ms;
+            gHw.busyTicks+=uint64_t(A830_XO_HZ)*15500/1000000ull;   // ~97% busy per 16 ms window
+            dcvs.noteSubmit();
+            dcvs.serviceTick(gEnv.now);
+            if(!reachedWin && dcvs.policyLevel()==14)reachedWin=w;
+        }
+        CHECK(reachedWin>0 && reachedWin<=6);
+        CHECK(dcvs.stats().deadlineBoosts==0 && dcvs.stats().sustainHolds==0);
+        CHECK(dcvs.policyLevel()==14 && dcvs.level()==14 && dcvs.khz(dcvs.level())==1100000 && dcvs.bus()==11);
+    }
+}
+
 int main()
 {
+    testDeadlineBoostCoalesceAndVerify();
     testOppMaxPublication();
     testFullTableAndAcd();
     testVoteFailures();
