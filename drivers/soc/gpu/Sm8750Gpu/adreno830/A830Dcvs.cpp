@@ -67,6 +67,7 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     policy_=level_;
     haveSample_=false;down_=saturated_=0;raisedLast_=false;idle_=false;
     wakeUntil_=touchUntil_=lateUntil_=0;lateLevel_=0;lastBusyPermille_=0;windowBusyNs_=0;
+    winBusyNs_=0;winWorkKhzNs_=0;
     submits_=seenSubmits_=vsyncs_=windowVsyncs_=late_=seenLate_=underrunTotal_=seenUnderruns_=0;
     lastSubmitNs_=lastVsyncNs_=lastWindow_=0;touchPrimed_=false;inputEvents_=inputSeen_=0;
     boostKhz_=0;boostUntilNs_=0;
@@ -77,6 +78,8 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     for(auto &slot:deadlineInbox_)slot={};
     for(auto &entry:deadlines_)entry={};
     deadlineBoostEnabled_=1;deadlineBoostUntil_=0;deadlineBoostLevel_=0;deadlineBoostActive_=false;
+    deadlinePreemptReset_=0;deadlineLastMissNs_=0;deadlineBoostPrePolicy_=0;
+    deadlineLeadActive_=false;deadlinePreempt_=true;
 #ifdef ADRENO830_MACOS
     /* UniXNU-piano: a ceiling set before S10 holds from the first vote (pagani-gpu-dcvs=0's at start included). */
     {
@@ -240,17 +243,17 @@ void A830Dcvs::noteFenceDeadline(uint32_t fence,uint64_t deadlineNs)
     if(!initialized_ || !fence || !deadlineNs)return;
     if(!__atomic_load_n(&deadlineBoostEnabled_,__ATOMIC_ACQUIRE))return;
     if(fencePassed(power_->retiredSeqno(),fence))return;
-    const uint64_t lead=ms(config_.deadlineLeadMs);
-    const uint64_t triggerNs=deadlineNs>lead?deadlineNs-lead:0;
     for(unsigned i=0;i<kDeadlineInboxSize;++i) {
         uint32_t expected=0;
         if(__atomic_compare_exchange_n(&deadlineInbox_[i].state,&expected,1u,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)) {
             deadlineInbox_[i].fence=fence;
-            deadlineInbox_[i].triggerNs=triggerNs;
+            deadlineInbox_[i].deadlineNs=deadlineNs;
             __atomic_store_n(&deadlineInbox_[i].state,2u,__ATOMIC_RELEASE);
 #if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
             if(erhaiTraceOn(&erhai_trace_gpu)) {
                 const uint64_t now=env_.nowNs(env_.context);
+                const uint64_t lead=ms(config_.deadlineLeadMs);
+                const uint64_t triggerNs=deadlineNs>lead?deadlineNs-lead:0;
                 const uint64_t remDeadlineUs=deadlineNs>now?(deadlineNs-now)/1000u:0u;
                 const uint64_t remTriggerUs=triggerNs>now?(triggerNs-now)/1000u:0u;
                 const uint32_t b=remDeadlineUs>0xFFFFFFFFu?0xFFFFFFFFu:uint32_t(remDeadlineUs);
@@ -268,6 +271,7 @@ void A830Dcvs::noteFenceDeadline(uint32_t fence,uint64_t deadlineNs)
 void A830Dcvs::setDeadlineBoostEnabled(bool enabled)
 {
     __atomic_store_n(&deadlineBoostEnabled_,enabled?1u:0u,__ATOMIC_RELEASE);
+    if(enabled)__atomic_store_n(&deadlinePreemptReset_,1u,__ATOMIC_RELEASE);
     if(initialized_)env_.wake(env_.context);
 }
 
@@ -319,7 +323,7 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
     /* 1. A pending recovery first: nothing else may touch the GPU meanwhile. */
     if(recovery_ && recovery_->pending()) {
         recovery_->runPending();
-        haveSample_=false;   /* the GMU busy counter restarted with the GMU */
+        haveSample_=false;winBusyNs_=0;winWorkKhzNs_=0;   /* the GMU busy counter restarted with the GMU */
         now=env_.nowNs(env_.context);
     }
     if(recovery_ && recovery_->lost()) {
@@ -364,6 +368,7 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         }
         /* After a wake or a recovery the GMU runs what it was started with. */
         if(power_->votedLevel()!=level_ || power_->votedBus()!=bus_) {
+            if(power_->votedLevel()!=level_)flushBusySegment();
             account(now);
             level_=power_->votedLevel();bus_=power_->votedBus();
         }
@@ -428,10 +433,12 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
     } else {
         /* Asleep (or being recovered): no register, no vote. The GPU is idle, so the governor sits at the floor and
          * the next GMU start (HFI M9) gets the floor or a boost still running (A830PowerState adds its wake boosts). */
-        haveSample_=false;
+        haveSample_=false;winBusyNs_=0;winWorkKhzNs_=0;
         account(now);
         policy_=floor_;down_=saturated_=0;raisedLast_=false;
-        deadlineBoostUntil_=0;deadlineBoostLevel_=0;deadlineBoostActive_=false;
+        deadlineBoostUntil_=0;deadlineLastMissNs_=0;
+        deadlineBoostLevel_=0;deadlineBoostPrePolicy_=0;deadlineBoostActive_=false;
+        deadlineLeadActive_=false;deadlinePreempt_=true;
         for(unsigned i=0;i<kDeadlineInboxSize;++i)
             if(__atomic_load_n(&deadlineInbox_[i].state,__ATOMIC_ACQUIRE)==2u)
                 __atomic_store_n(&deadlineInbox_[i].state,0u,__ATOMIC_RELEASE);
@@ -483,7 +490,7 @@ void A830Dcvs::sampleTouch(uint64_t now)
     /* The screen rule: touches on the dark display neither boost nor pre-wake (A830PowerState::noteTouch ignores them too). */
     if(power_->config().screenSlumber!=A830SlumberOff && power_->screenOff())return;
     ++stats_.touches;
-    if(now>=touchUntil_)++stats_.touchBoosts;
+    if(now>=touchUntil_) {++stats_.touchBoosts;deadlinePreempt_=true;}
     touchUntil_=now+ms(config_.touchHoldMs);   /* held until 300 ms after the last touch */
     power_->noteTouch();
 }
@@ -508,21 +515,43 @@ void A830Dcvs::account(uint64_t now)
     lastAccount_=now;
 }
 
+void A830Dcvs::flushBusySegment()
+{
+    if(!haveSample_)return;
+    uint64_t ticks=0;
+    if(!power_->accessBegin(false)) {haveSample_=false;winBusyNs_=0;winWorkKhzNs_=0;return;}
+    readBusy(&ticks);
+    power_->accessEnd(false);
+    const uint64_t segBusyNs=ticksToNs(ticks-lastTicks_);
+    lastTicks_=ticks;
+    winBusyNs_+=segBusyNs;
+    winWorkKhzNs_+=segBusyNs*uint64_t(khz(level_));
+}
+
 void A830Dcvs::window(uint64_t now)
 {
     uint64_t ticks=0;
-    if(!power_->accessBegin(false)) {haveSample_=false;return;}
+    if(!power_->accessBegin(false)) {haveSample_=false;winBusyNs_=0;winWorkKhzNs_=0;return;}
     readBusy(&ticks);
     power_->accessEnd(false);
     const uint32_t vsyncs=__atomic_load_n(&vsyncs_,__ATOMIC_ACQUIRE);
     if(!haveSample_ || now<=lastSample_) {
         lastTicks_=ticks;lastSample_=lastWindow_=now;windowVsyncs_=vsyncs;haveSample_=true;
+        winBusyNs_=0;winWorkKhzNs_=0;
         return;
     }
     const uint64_t span=now-lastSample_;
-    uint64_t busyNs=ticksToNs(ticks-lastTicks_);
-    if(busyNs>span)busyNs=span;
+    const uint64_t tailBusyNs=ticksToNs(ticks-lastTicks_);
+    uint64_t busyNs=winBusyNs_+tailBusyNs;
+    uint64_t workKhzNs=winWorkKhzNs_+tailBusyNs*uint64_t(khz(level_));
+    winBusyNs_=0;winWorkKhzNs_=0;
+    if(busyNs>span) {
+        const uint64_t avgKhz=workKhzNs/busyNs;
+        busyNs=span;
+        workKhzNs=avgKhz*span;
+    }
     const uint32_t busy=uint32_t(busyNs*1000/span);
+    const uint64_t workKhz=workKhzNs/span;
     lastTicks_=ticks;lastSample_=lastWindow_=now;windowVsyncs_=vsyncs;
     windowBusyNs_=busyNs;
     __atomic_store_n(&stats_.busyNs,stats_.busyNs+busyNs,__ATOMIC_RELAXED);
@@ -546,15 +575,16 @@ void A830Dcvs::window(uint64_t now)
     }
     const bool submitted=__atomic_load_n(&submits_,__ATOMIC_RELAXED)!=windowSubmits_;
     windowSubmits_=__atomic_load_n(&submits_,__ATOMIC_RELAXED);
-    policy_=decide(now,busy,submitted || power_->inFlight());
+    policy_=decide(now,busy,workKhz,submitted || power_->inFlight());
 }
 
-uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,bool active)
+uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,uint64_t workKhz,bool active)
 {
     if(!config_.governor)return fixedLevel();
-    /* Demand: the frequency that would have kept this window at the target busy (75 %). */
+    /* Demand: the frequency that would have kept this window at the target busy (75 %),
+     * using cycle-weighted work across any mid-window level transitions. */
     const uint64_t current=khz(level_);
-    const uint64_t demand=current*busyPermille/config_.targetBusyPermille;
+    const uint64_t demand=workKhz*1000/config_.targetBusyPermille;
     uint8_t policy=policy_;
     bool raised=false;
     if(busyPermille>=config_.upBusyPermille) {
@@ -588,6 +618,7 @@ uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,bool active)
     /* Idle: 64 ms without a submission and nothing in flight -> the floor. */
     const uint64_t lastSubmit=__atomic_load_n(&lastSubmitNs_,__ATOMIC_ACQUIRE);
     if(!active && now-lastSubmit>=ms(config_.idleMs)) {
+        deadlinePreempt_=true;
         policy=floor_;down_=saturated_=0;raisedLast_=false;
         __atomic_store_n(&idle_,true,__ATOMIC_RELEASE);
     }
@@ -605,14 +636,54 @@ void A830Dcvs::checkDeadlineBoost(uint64_t now,uint64_t *nextTrigger)
             if(__atomic_load_n(&deadlineInbox_[i].state,__ATOMIC_ACQUIRE)==2u)
                 __atomic_store_n(&deadlineInbox_[i].state,0u,__ATOMIC_RELEASE);
         for(auto &entry:deadlines_)entry={};
-        deadlineBoostUntil_=0;deadlineBoostLevel_=0;deadlineBoostActive_=false;
+        __atomic_store_n(&deadlinePreemptReset_,0u,__ATOMIC_RELEASE);
+        deadlineBoostUntil_=0;deadlineLastMissNs_=0;
+        deadlineBoostLevel_=0;deadlineBoostPrePolicy_=0;deadlineBoostActive_=false;
+        deadlineLeadActive_=false;deadlinePreempt_=true;
         return;
     }
+    if(__atomic_exchange_n(&deadlinePreemptReset_,0u,__ATOMIC_ACQ_REL))deadlinePreempt_=true;
+    const uint32_t retired=power_->retiredSeqno();
+    /* The ring retires in order (A830Fence.h). Fold each VSync into its newest fence
+     * before checking retirement, even if the previous fence already completed. */
+    for(unsigned i=0;i<kDeadlineInboxSize;++i) {
+        if(__atomic_load_n(&deadlineInbox_[i].state,__ATOMIC_ACQUIRE)!=2u)continue;
+        const uint32_t fence=deadlineInbox_[i].fence;
+        const uint64_t deadlineNs=deadlineInbox_[i].deadlineNs;
+        __atomic_store_n(&deadlineInbox_[i].state,0u,__ATOMIC_RELEASE);
+        if(fencePassed(retired,fence) || deadlineNs<=deadlineLastMissNs_)continue;
+        int match=-1,freeSlot=-1,latestSlot=-1;
+        for(unsigned j=0;j<kDeadlinePendingMax;++j) {
+            if(deadlines_[j].active && fencePassed(retired,deadlines_[j].fence))deadlines_[j].active=false;
+            if(deadlines_[j].active) {
+                if(deadlines_[j].deadlineNs==deadlineNs || deadlines_[j].fence==fence) {match=int(j);break;}
+                if(latestSlot<0 || deadlines_[j].deadlineNs>deadlines_[latestSlot].deadlineNs)latestSlot=int(j);
+            } else if(freeSlot<0) {
+                freeSlot=int(j);
+            }
+        }
+        if(match>=0) {
+            auto &entry=deadlines_[match];
+            if(deadlineNs<entry.deadlineNs)entry.deadlineNs=deadlineNs;
+            if(!fencePassed(entry.fence,fence))entry.fence=fence;
+        } else if(freeSlot>=0) {
+            deadlines_[freeSlot]={fence,deadlineNs,true};
+        } else if(latestSlot>=0 && deadlineNs<deadlines_[latestSlot].deadlineNs) {
+            deadlines_[latestSlot]={fence,deadlineNs,true};
+        }
+    }
+    /* Expire active boost: if speculative lead neither caught a real miss nor raised policy_ while active,
+     *    defer steady-state triggers to raw deadlineNs until a confirmed miss, idle, or new touch restores lead. */
     if(deadlineBoostActive_ && now>=deadlineBoostUntil_) {
+        if(!deadlineLastMissNs_ && policy_<=deadlineBoostPrePolicy_ && !__atomic_load_n(&idle_,__ATOMIC_ACQUIRE))
+            deadlinePreempt_=false;
         const uint8_t expiredFrom=deadlineBoostLevel_;
         deadlineBoostActive_=false;
         deadlineBoostLevel_=0;
         deadlineBoostUntil_=0;
+        deadlineLastMissNs_=0;
+        deadlineBoostPrePolicy_=0;
+        deadlineLeadActive_=false;
 #if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
         if(erhaiTraceOn(&erhai_trace_gpu)) {
             const uint8_t nextLevel=wanted(now);
@@ -623,69 +694,50 @@ void A830Dcvs::checkDeadlineBoost(uint64_t now,uint64_t *nextTrigger)
         (void)expiredFrom;
 #endif
     }
-    const uint32_t retired=power_->retiredSeqno();
-    for(unsigned i=0;i<kDeadlineInboxSize;++i) {
-        if(__atomic_load_n(&deadlineInbox_[i].state,__ATOMIC_ACQUIRE)!=2u)continue;
-        const uint32_t fence=deadlineInbox_[i].fence;
-        const uint64_t triggerNs=deadlineInbox_[i].triggerNs;
-        __atomic_store_n(&deadlineInbox_[i].state,0u,__ATOMIC_RELEASE);
-        if(fencePassed(retired,fence))continue;
-        int match=-1,freeSlot=-1,latestSlot=-1;
-        for(unsigned j=0;j<kDeadlinePendingMax;++j) {
-            if(deadlines_[j].active && fencePassed(retired,deadlines_[j].fence))deadlines_[j].active=false;
-            if(deadlines_[j].active) {
-                if(deadlines_[j].fence==fence) {match=int(j);break;}
-                if(latestSlot<0 || deadlines_[j].triggerNs>deadlines_[latestSlot].triggerNs)latestSlot=int(j);
-            } else if(freeSlot<0) {
-                freeSlot=int(j);
+    /* A lead vote can cover several frames. Keep each fence queued until it retires or
+     * reaches its own deadline, even when another frame misses in the same tick. */
+    const DeadlineEntry *next=nullptr;
+    uint32_t missedFence=0;
+    for(auto &entry:deadlines_) {
+        if(!entry.active)continue;
+        if(fencePassed(retired,entry.fence)) {entry.active=false;continue;}
+        if(now>=entry.deadlineNs) {
+            if(entry.deadlineNs>deadlineLastMissNs_) {
+                deadlineLastMissNs_=entry.deadlineNs;
+                missedFence=entry.fence;
             }
-        }
-        if(match>=0) {
-            if(triggerNs<deadlines_[match].triggerNs)deadlines_[match].triggerNs=triggerNs;
-        } else if(freeSlot>=0) {
-            deadlines_[freeSlot]={fence,triggerNs,true};
-        } else if(latestSlot>=0 && triggerNs<deadlines_[latestSlot].triggerNs) {
-            deadlines_[latestSlot]={fence,triggerNs,true};
-        }
+            entry.active=false;
+        } else if(!next || entry.deadlineNs<next->deadlineNs)next=&entry;
     }
-    bool triggered=false;
-    uint32_t triggerFence=0;
-    uint64_t earliest=0;
-    for(unsigned j=0;j<kDeadlinePendingMax;++j) {
-        if(!deadlines_[j].active)continue;
-        if(fencePassed(retired,deadlines_[j].fence)) {deadlines_[j].active=false;continue;}
-        if(now>=deadlines_[j].triggerNs) {
-            triggerFence=deadlines_[j].fence;
-            deadlines_[j].active=false;
-            triggered=true;
-        } else if(!earliest || deadlines_[j].triggerNs<earliest) {
-            earliest=deadlines_[j].triggerNs;
-        }
-    }
-    if(triggered && config_.governor) {
-        /* Double from wantedLevel(now, includeWake=false) so transient non-input wakeBoost is not ratcheted
-         * by an idle repaint landing inside deadlineLeadMs, while policy, floor, touchBoost, lateLevel,
-         * requestBoost, and prior deadlineBoost all escalate on the first missed deadline. */
-        const uint8_t baseLevel=wantedLevel(now,false);
+    const uint64_t lead=ms(config_.deadlineLeadMs);
+    const bool allowLead=missedFence || (deadlineBoostActive_ ? !deadlineLeadActive_ : deadlinePreempt_);
+    const bool early=next && allowLead && next->deadlineNs-now<=lead;
+    if(next)*nextTrigger=allowLead && !early?next->deadlineNs-lead:next->deadlineNs;
+    /* Apply boost: exclude active deadlineBoostLevel_ from baseLevel unless escalating a confirmed miss.
+     *    Cap only unconfirmed speculative triggers at max(policy_, touchBoostKhz); confirmed misses remain uncapped. */
+    if((missedFence || early) && config_.governor) {
+        const bool escalate=deadlineBoostActive_ && (!deadlineLeadActive_ || missedFence);
+        const uint8_t baseLevel=wantedLevel(now,false,escalate);
         const uint64_t doubledKhz=uint64_t(khz(baseLevel))*2u;
         const uint32_t targetKhz=doubledKhz>0xFFFFFFFFull?0xFFFFFFFFu:uint32_t(doubledKhz);
-        const uint8_t boost=min8(levelAtLeast(targetKhz),ceiling());
+        uint8_t boost=min8(levelAtLeast(targetKhz),ceiling());
+        if(!missedFence && !escalate)boost=min8(boost,max8(policy_,levelAtLeast(config_.touchBoostKhz)));
+        if(!deadlineBoostActive_)deadlineBoostPrePolicy_=policy_;
         deadlineBoostLevel_=max8(deadlineBoostActive_?deadlineBoostLevel_:uint8_t(0),boost);
         deadlineBoostUntil_=now+ms(config_.deadlineBoostHoldMs);
         deadlineBoostActive_=true;
+        deadlineLeadActive_=early;
+        if(missedFence)deadlinePreempt_=true;
         ++stats_.deadlineBoosts;
 #if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
         if(erhaiTraceOn(&erhai_trace_gpu)) {
-            const uint8_t boostBus=deadlineBoostLevel_>=1 && deadlineBoostLevel_<=table_.count
-                ?table_.levels[deadlineBoostLevel_-1].bus_max:0;
-            erhaiTraceSlow(&erhai_trace_gpu,kErhaiTraceGpuDeadline,triggerFence,khz(deadlineBoostLevel_)/1000,
+            const uint8_t boostBus=busOf(deadlineBoostLevel_);
+            const uint32_t traceFence=missedFence?missedFence:next->fence;
+            erhaiTraceSlow(&erhai_trace_gpu,kErhaiTraceGpuDeadline,traceFence,khz(deadlineBoostLevel_)/1000,
                            1u|uint32_t(level_)<<8|uint32_t(deadlineBoostLevel_)<<16|uint32_t(boostBus)<<24);
         }
-#else
-        (void)triggerFence;
 #endif
     }
-    *nextTrigger=earliest;
 }
 
 void A830Dcvs::steer(uint64_t now)
@@ -701,18 +753,17 @@ void A830Dcvs::steer(uint64_t now)
         }
     }
     const uint8_t level=wanted(now);
-    const uint8_t bus=deadlineBoostActive(now) && level>=1 && level<=table_.count?table_.levels[level-1].bus_max:busOf(level);
-    vote(now,level,bus,lastBusyPermille_);
+    vote(now,level,busOf(level),lastBusyPermille_);
 }
 
-uint8_t A830Dcvs::wantedLevel(uint64_t now,bool includeWake) const
+uint8_t A830Dcvs::wantedLevel(uint64_t now,bool includeWake,bool includeDeadline) const
 {
     if(!config_.governor)return fixedLevel();
     uint8_t level=policy_;
     if(includeWake && now<wakeUntil_)level=max8(level,levelAtLeast(config_.wakeBoostKhz));
     if(now<touchUntil_)level=max8(level,levelAtLeast(config_.touchBoostKhz));
     if(now<lateUntil_)level=max8(level,lateLevel_);
-    if(deadlineBoostActive(now))level=max8(level,deadlineBoostLevel_);
+    if(includeDeadline && deadlineBoostActive(now))level=max8(level,deadlineBoostLevel_);
     if(now<__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE))level=max8(level,levelAtLeast(__atomic_load_n(&boostKhz_,__ATOMIC_ACQUIRE)));
     level=max8(level,floor_);
     /* The ceilings win over every boost. */
@@ -721,7 +772,7 @@ uint8_t A830Dcvs::wantedLevel(uint64_t now,bool includeWake) const
 
 uint8_t A830Dcvs::wanted(uint64_t now) const
 {
-    return wantedLevel(now,true);
+    return wantedLevel(now,true,true);
 }
 
 void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille)
@@ -760,6 +811,9 @@ void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille
         return;
     }
     refusedLevel_=refusedBus_=0;
+    /* HFI acknowledges a vote without a clock-change timestamp (A830Hfi::perfVoteLocked).
+     * Charge through the first post-ACK sample at the previously acknowledged level. */
+    if(level!=level_)flushBusySegment();
     account(now);
     level_=level;bus_=bus;
 #if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)

@@ -1871,7 +1871,7 @@ void registerGpuDeadlineBoost()
   oid.oid_parent = &sysctl__machdep_children; oid.oid_number = OID_AUTO;
   oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
   oid.oid_name = "sm8750_gpu_deadline_boost"; oid.oid_handler = sysctlGpuDeadlineBoost; oid.oid_fmt = "I";
-  oid.oid_descr = "Display fence deadline GPU clock and bus boost (0/1)";
+  oid.oid_descr = "Display fence deadline GPU clock boost (0/1)";
   oid.oid_version = SYSCTL_OID_VERSION; sysctl_register_oid(&oid);
 }
 }  // namespace
