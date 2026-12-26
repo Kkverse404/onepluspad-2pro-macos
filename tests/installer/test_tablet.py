@@ -26,6 +26,7 @@ sys.path.insert(0, str(REPO / 'tools/installer'))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import main  # noqa: E402
 import setup_server as setup  # noqa: E402
+import sparse as sparse_module  # noqa: E402
 import tablet  # noqa: E402
 import test_install as host  # noqa: E402
 from layout import CFG, LAYOUT_SYSTEMS, MACOS_NAME, parse, shares  # noqa: E402
@@ -1214,6 +1215,24 @@ def collapse(items):
 
 
 class SparseWriter(unittest.TestCase):
+    def sparse_image(self, root, total, *chunks, count=None, name='image.sparse'):
+        image = root / name
+        header = host.struct.pack('<IHHHHIIII', MAGIC, 1, 0, 28, 12, BLOCK,
+                                  total, len(chunks) if count is None else count, 0)
+        image.write_bytes(header + b''.join(chunks))
+        return image
+
+    def chunk(self, kind, count, payload=b'', size=None):
+        if size is None:
+            size = {0xCAC1: 12 + len(payload), 0xCAC2: 16, 0xCAC3: 12, 0xCAC4: 16}[kind]
+        return host.struct.pack('<HHII', kind, 0, count, size) + payload
+
+    def reject(self, image, device):
+        before = device.read_bytes()
+        with self.assertRaises(ValueError):
+            sparse_write(image, device)
+        self.assertEqual(device.read_bytes(), before)
+
     def test_raw_fill_and_dont_care_are_written_and_read_back(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1221,10 +1240,11 @@ class SparseWriter(unittest.TestCase):
             device.write_bytes(b'\xee' * (6 * BLOCK))
             image = root / 'image.sparse'
             raw = bytes(range(256)) * 16
-            image.write_bytes(host.struct.pack('<IHHHHIIII', MAGIC, 1, 0, 28, 12, BLOCK, 5, 3, 0) +
+            image.write_bytes(host.struct.pack('<IHHHHIIII', MAGIC, 1, 0, 28, 12, BLOCK, 5, 4, 0) +
                               host.struct.pack('<HHII', 0xCAC1, 0, 1, 12 + BLOCK) + raw +
                               host.struct.pack('<HHIII', 0xCAC2, 0, 2, 16, 0) +
-                              host.struct.pack('<HHII', 0xCAC3, 0, 2, 12))
+                              host.struct.pack('<HHII', 0xCAC3, 0, 2, 12) +
+                              host.struct.pack('<HHIII', 0xCAC4, 0, 0, 16, 0))
             self.assertEqual(sparse_write(image, device), 3 * BLOCK)
             data = device.read_bytes()
             self.assertEqual(data[:BLOCK], raw)
@@ -1237,6 +1257,143 @@ class SparseWriter(unittest.TestCase):
             plain.write_bytes(bytes(7 * BLOCK))
             with self.assertRaisesRegex(ValueError, 'does not fit'):
                 sparse_write(plain, device)
+
+    def test_sparse_validation_rejects_malformed_images_before_any_write(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            device = root / 'device'
+            first_raw = self.chunk(0xCAC1, 1, b'a' * BLOCK)
+            cases = (
+                ('truncated_file_header', host.struct.pack('<I', MAGIC) + b'\0' * 8),
+                ('count_exceeds_logical_size',
+                 self.sparse_image(root, 1, self.chunk(0xCAC1, 2, b'a' * (2 * BLOCK))).read_bytes()),
+                ('truncated_raw_after_valid_chunk',
+                 self.sparse_image(root, 2, first_raw, self.chunk(0xCAC1, 1, b'b' * 100, size=12 + BLOCK)).read_bytes()),
+                ('truncated_fill_empty_after_valid_chunk',
+                 self.sparse_image(root, 2, first_raw, self.chunk(0xCAC2, 1, b'', size=16)).read_bytes()),
+                ('truncated_fill_partial_after_valid_chunk',
+                 self.sparse_image(root, 2, first_raw, self.chunk(0xCAC2, 1, b'\x01\x02', size=16)).read_bytes()),
+                ('truncated_crc32_after_valid_chunk',
+                 self.sparse_image(root, 1, first_raw, self.chunk(0xCAC4, 0, b'\0\0', size=16)).read_bytes()),
+                ('truncated_chunk_header_after_valid_chunk',
+                 self.sparse_image(root, 2, first_raw, b'\0' * 11).read_bytes()),
+                ('unknown_chunk_type_after_valid_chunk',
+                 self.sparse_image(root, 2, first_raw, self.chunk(0x1234, 1, size=12)).read_bytes()),
+                ('chunk_span_shorter_than_logical_size',
+                 self.sparse_image(root, 2, first_raw).read_bytes()),
+                ('trailing_bytes_after_chunks',
+                 self.sparse_image(root, 1, first_raw).read_bytes() + b'\0'),
+            )
+            image = root / 'case.sparse'
+            for name, content in cases:
+                with self.subTest(case=name):
+                    device.write_bytes(b'\xee' * (3 * BLOCK))
+                    image.write_bytes(content)
+                    self.reject(image, device)
+
+    def test_sparse_validation_rejects_mismatched_chunk_sizes_and_crc_count(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            device = root / 'device'
+            device.write_bytes(b'\xee' * (2 * BLOCK))
+            cases = (
+                (0xCAC1, 1, b'a' * BLOCK, 12),
+                (0xCAC2, 1, b'\0' * 4, 12),
+                (0xCAC3, 1, b'', 16),
+                (0xCAC4, 0, b'\0' * 4, 12),
+                (0xCAC4, 1, b'\0' * 4, 16),
+            )
+            for kind, count, payload, size in cases:
+                with self.subTest(kind=kind, count=count, size=size):
+                    image = self.sparse_image(root, 1, self.chunk(kind, count, payload, size))
+                    self.reject(image, device)
+
+    def test_sparse_mid_write_short_reads_fail_instead_of_silently_passing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            device = root / 'device'
+            original_open = sparse_module.Path.open
+
+            class ShortPayloadReader:
+                def __init__(self, stream, target_size, short_data):
+                    self.stream, self.target_size, self.short_data = stream, target_size, short_data
+
+                def read(self, size=-1):
+                    data = self.stream.read(size)
+                    return self.short_data if size == self.target_size else data
+
+                def __getattr__(self, name):
+                    return getattr(self.stream, name)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return self.stream.__exit__(*args)
+
+            cases = (
+                ('raw', self.sparse_image(root, 1, self.chunk(0xCAC1, 1, b'a' * BLOCK), name='raw.sparse'),
+                 BLOCK, b'a' * 100),
+                ('fill', self.sparse_image(root, 1, self.chunk(0xCAC2, 1, b'\x12\x34\x56\x78'), name='fill.sparse'),
+                 4, b''),
+            )
+            for label, image, target_size, short_data in cases:
+                with self.subTest(case=label):
+                    device.write_bytes(b'\xee' * BLOCK)
+                    before = device.read_bytes()
+
+                    def open_source(path, mode='r', *args, **kwargs):
+                        stream = original_open(path, mode, *args, **kwargs)
+                        if Path(path) == image and mode == 'rb':
+                            return ShortPayloadReader(stream, target_size, short_data)
+                        return stream
+
+                    with mock.patch.object(sparse_module.Path, 'open', open_source), self.assertRaises(ValueError):
+                        sparse_write(image, device)
+                    self.assertEqual(device.read_bytes(), before)
+
+    def test_raw_source_shrink_and_growth_are_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            image = root / 'plain'
+            image.write_bytes(b'a' * BLOCK)
+            device = root / 'device'
+            original_open = sparse_module.Path.open
+
+            class ChangedReader:
+                def __init__(self, stream, mode):
+                    self.stream, self.mode, self.payload_reads = stream, mode, 0
+
+                def read(self, size=-1):
+                    data = self.stream.read(size)
+                    if size == 28:
+                        return data
+                    self.payload_reads += 1
+                    if self.mode == 'shrink' and self.payload_reads == 1:
+                        return data[:100]
+                    if self.mode == 'grow' and self.payload_reads == 2:
+                        return b'x'
+                    return data
+
+                def __getattr__(self, name):
+                    return getattr(self.stream, name)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return self.stream.__exit__(*args)
+
+            for mode in ('shrink', 'grow'):
+                with self.subTest(mode=mode):
+                    device.write_bytes(b'\xee' * (2 * BLOCK))
+
+                    def open_source(path, file_mode='r', *args, **kwargs):
+                        stream = original_open(path, file_mode, *args, **kwargs)
+                        return ChangedReader(stream, mode) if Path(path) == image and file_mode == 'rb' else stream
+
+                    with mock.patch.object(sparse_module.Path, 'open', open_source), self.assertRaises(ValueError):
+                        sparse_write(image, device)
 
 
 class Protocol(unittest.TestCase):
