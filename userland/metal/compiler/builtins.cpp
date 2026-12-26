@@ -478,6 +478,28 @@ Value fractionAndExponent(const Call &c) {
     c.t.store(c.t.deref(c.operand(1), exponent), exponent, {nir_frexp_exp(c.b(), x)}, 0);
     return {nir_frexp_sig(c.b(), x)};
 }
+// IEEE-754 nextafter in integer sign-magnitude order (C99 7.12.11.3 / OpenCL C 1.2 6.12.2), immune to FP flush-to-zero and fast-math.
+// Exponent masks (0x7c00, 0x7f800000) per IEEE-754-2008 3.4; quiet-NaN leading significand bits (0x0200, 0x00400000) per 6.2.1.
+Value nextAfter(const Call &c) {
+    auto *type = c.call.getType(), *scalar = type->getScalarType();
+    if (c.count() != 2 || (!scalar->isHalfTy() && !scalar->isFloatTy()) || c.operand(0)->getType() != type || c.operand(1)->getType() != type) c.refuse();
+    auto *b = c.b();
+    nir_def *x = c.def(0), *y = c.def(1);
+    const unsigned bits = x->bit_size;
+    const uint64_t signBit = 1ull << (bits - 1), absMask = signBit - 1;
+    const uint64_t inf = bits == 16 ? 0x7c00 : 0x7f800000, quiet = bits == 16 ? 0x0200 : 0x00400000;
+    nir_def *sign = nir_imm_intN_t(b, int64_t(signBit), bits), *mask = nir_imm_intN_t(b, int64_t(absMask), bits);
+    nir_def *ax = nir_iand(b, x, mask), *ay = nir_iand(b, y, mask), *infDef = nir_imm_intN_t(b, int64_t(inf), bits);
+    nir_def *xNan = nir_ult(b, infDef, ax), *yNan = nir_ult(b, infDef, ay);
+    nir_def *xZero = nir_ieq_imm(b, ax, 0), *yZero = nir_ieq_imm(b, ay, 0);
+    nir_def *equal = nir_ior(b, nir_ieq(b, x, y), nir_iand(b, xZero, yZero));
+    nir_def *sameSign = nir_ieq_imm(b, nir_iand(b, nir_ixor(b, x, y), sign), 0);
+    nir_def *step = nir_bcsel(b, nir_iand(b, sameSign, nir_ult(b, ax, ay)), nir_iadd_imm(b, x, 1), nir_iadd_imm(b, x, -1));
+    nir_def *fromZero = nir_ior_imm(b, nir_iand(b, y, sign), 1);
+    nir_def *result = nir_bcsel(b, equal, y, nir_bcsel(b, xZero, fromZero, step));
+    nir_def *q = nir_imm_intN_t(b, int64_t(quiet), bits);
+    return {c.t.fit(nir_bcsel(b, xNan, nir_ior(b, x, q), nir_bcsel(b, yNan, nir_ior(b, y, q), result)), type)};
+}
 
 // Kernel attributes read by a program-scope variable: get_<name>.<type>, with the lane of a vector one as operand.
 Value system(const Call &c, const char *attribute) {
@@ -528,7 +550,7 @@ const std::unordered_map<std::string_view, Emit> &table() {
         {"fma", A(nir_ffma_weak(b, x[0], x[1], x[2]))}, {"fmuladd", A(nir_ffma_weak(b, x[0], x[1], x[2]))}, {"dot", A(nir_fdot(b, x[0], x[1]))},
         {"sincos", sineAndCosine}, {"frexp", fractionAndExponent},
         {"mad", A(nir_ffma_weak(b, x[0], x[1], x[2]))}, {"hypot", A(hypotenuse(b, x[0], x[1]))}, {"cbrt", A(nir_copysign(b, nir_fpow(b, nir_fabs(b, x[0]), like(b, x[0], 1.0 / 3)), x[0]))},
-        {"pown", A(integralPower(b, x[0], x[1]))}, {"rootn", A(root(b, x[0], x[1]))}, {"remainder", A(remainder(b, x[0], x[1]))},
+        {"pown", A(integralPower(b, x[0], x[1]))}, {"rootn", A(root(b, x[0], x[1]))}, {"remainder", A(remainder(b, x[0], x[1]))}, {"nextafter", nextAfter},
         {"log1p", A(logarithmOfOneAnd(b, x[0]))}, {"expm1", A(exponentialLessOne(b, x[0]))}, {"logb", A(exponentOf(b, x[0]))},
         {"asinpi", A(nir_fmul_imm(b, arcsine(b, x[0]), M_1_PI))}, {"acospi", A(nir_fmul_imm(b, arccosine(b, x[0]), M_1_PI))},
         {"atanpi", A(nir_fmul_imm(b, angle(b, x[0], like(b, x[0], 1)), M_1_PI))}, {"atan2pi", A(nir_fmul_imm(b, angle(b, x[0], x[1]), M_1_PI))},

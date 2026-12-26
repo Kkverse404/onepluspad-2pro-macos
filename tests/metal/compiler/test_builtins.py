@@ -288,6 +288,92 @@ class Builtins(unittest.TestCase):
     def test_counts_of_zero(self):
         self.check(ZERO_IS_DEFINED, ', i1 false')
 
+    def test_nextafter(self):
+        """Bit-exact IEEE-754 / OpenCL nextafter for scalar and vector f32 and f16, including fast-math and subnormals."""
+        f32_rows = [
+            # NaNs quieted per IEEE-754-2008 §6.2.1; propagating quieted x when both are NaN is permitted by §6.2.3
+            (0x7f812345, 0x3f800000, 0x7fc12345), (0x7fc12345, 0x3f800000, 0x7fc12345),
+            (0xff812345, 0x3f800000, 0xffc12345), (0x3f800000, 0x7f812345, 0x7fc12345),
+            (0x3f800000, 0x7fc12345, 0x7fc12345), (0x7f812345, 0xff812345, 0x7fc12345),
+            # x == y returns y (including signed-zero pairs)
+            (0x3f800000, 0x3f800000, 0x3f800000), (0x00000000, 0x80000000, 0x80000000),
+            (0x80000000, 0x00000000, 0x00000000), (0x00000000, 0x00000000, 0x00000000),
+            (0x80000000, 0x80000000, 0x80000000),
+            # +/-0.0 stepping to +/-min_subnormal
+            (0x00000000, 0x3f800000, 0x00000001), (0x80000000, 0x3f800000, 0x00000001),
+            (0x00000000, 0xbf800000, 0x80000001), (0x80000000, 0xbf800000, 0x80000001),
+            (0x00000000, 0x80000001, 0x80000001),
+            # subnormal -> zero sign preservation, subnormal -> subnormal, subnormal <-> normal
+            (0x00000001, 0x00000000, 0x00000000), (0x00000001, 0x80000000, 0x00000000),
+            (0x00000001, 0xbf800000, 0x00000000), (0x80000001, 0x00000000, 0x80000000),
+            (0x80000001, 0x80000000, 0x80000000), (0x80000001, 0x3f800000, 0x80000000),
+            (0x00000001, 0x00000002, 0x00000002), (0x007fffff, 0x7f800000, 0x00800000),
+            (0x00800000, 0x00000000, 0x007fffff),
+            # normals, FLT_MAX <-> +/-inf, +/-inf -> +/-FLT_MAX
+            (0x3f800000, 0x7f800000, 0x3f800001), (0x3f800000, 0xff800000, 0x3f7fffff),
+            (0xbf800000, 0x7f800000, 0xbf7fffff), (0xbf800000, 0xff800000, 0xbf800001),
+            (0x7f7fffff, 0x7f800000, 0x7f800000), (0xff7fffff, 0xff800000, 0xff800000),
+            (0x7f800000, 0x7f800000, 0x7f800000), (0xff800000, 0xff800000, 0xff800000),
+            (0x7f800000, 0x00000000, 0x7f7fffff), (0x7f800000, 0xff800000, 0x7f7fffff),
+            (0xff800000, 0x00000000, 0xff7fffff), (0xff800000, 0x7f800000, 0xff7fffff),
+        ]
+        f16_rows = [
+            (0x7c55, 0x3c00, 0x7e55), (0x7e55, 0x3c00, 0x7e55), (0xfc55, 0x3c00, 0xfe55),
+            (0x3c00, 0x7c55, 0x7e55), (0x3c00, 0x7e55, 0x7e55), (0x7c55, 0xfc55, 0x7e55),
+            (0x3c00, 0x3c00, 0x3c00), (0x0000, 0x8000, 0x8000), (0x8000, 0x0000, 0x0000),
+            (0x0000, 0x0000, 0x0000), (0x8000, 0x8000, 0x8000), (0x0000, 0x3c00, 0x0001),
+            (0x8000, 0x3c00, 0x0001), (0x0000, 0xbc00, 0x8001), (0x8000, 0xbc00, 0x8001),
+            (0x0000, 0x8001, 0x8001), (0x0001, 0x0000, 0x0000), (0x0001, 0x8000, 0x0000),
+            (0x0001, 0xbc00, 0x0000), (0x8001, 0x0000, 0x8000), (0x8001, 0x8000, 0x8000),
+            (0x8001, 0x3c00, 0x8000), (0x0001, 0x0002, 0x0002), (0x03ff, 0x7c00, 0x0400),
+            (0x0400, 0x0000, 0x03ff), (0x3c00, 0x7c00, 0x3c01), (0x3c00, 0xfc00, 0x3bff),
+            (0xbc00, 0x7c00, 0xbbff), (0xbc00, 0xfc00, 0xbc01), (0x7bff, 0x7c00, 0x7c00),
+            (0xfbff, 0xfc00, 0xfc00), (0x7c00, 0x7c00, 0x7c00), (0xfc00, 0xfc00, 0xfc00),
+            (0x7c00, 0x0000, 0x7bff), (0x7c00, 0xfc00, 0x7bff), (0xfc00, 0x0000, 0xfbff),
+            (0xfc00, 0x7c00, 0xfbff),
+        ]
+
+        def check_bits(name, ftype, itype, width, rows, fast=False):
+            body = (f'%a = bitcast {itype} %x0 to {ftype}\n'
+                    f'%b = bitcast {itype} %x1 to {ftype}\n'
+                    f'%v = call {"fast " if fast else ""}{ftype} @{name}({ftype} %a, {ftype} %b)\n'
+                    f'%r0 = bitcast {ftype} %v to {itype}')
+            pack = lambda v: tuple(signed(c, width) for c in v) if isinstance(v, tuple) else signed(v, width)
+            unpack = lambda v: tuple(unsigned(c, width) for c in v) if isinstance(v, tuple) else unsigned(v, width)
+            got, = self.evaluate(body, [itype, itype], [itype], [[pack(x) for x, _, _ in rows], [pack(y) for _, y, _ in rows]],
+                                 f'declare {ftype} @{name}({ftype}, {ftype})')
+            self.assertEqual([w for _, _, w in rows], [unpack(g) for g in got])
+
+        for label, args in (
+            ('f32', ('air.nextafter.f32', F, I, 32, f32_rows, False)),
+            ('f32-fast', ('air.nextafter.f32', F, I, 32, f32_rows, True)),
+            ('fast_nextafter.f32', ('air.fast_nextafter.f32', F, I, 32, f32_rows, False)),
+            ('f16', ('air.nextafter.f16', H, 'i16', 16, f16_rows, False)),
+            ('v4f32', ('air.nextafter.v4f32', V4, '<4 x i32>', 32, [
+                ((0x00000000, 0x80000001, 0x007fffff, 0x7f800000),
+                 (0x80000000, 0x3f800000, 0x7f800000, 0x00000000),
+                 (0x80000000, 0x80000000, 0x00800000, 0x7f7fffff)),
+                ((0x7f812345, 0x3f800000, 0xff800000, 0xbf800000),
+                 (0x3f800000, 0x7f800001, 0x00000000, 0xff800000),
+                 (0x7fc12345, 0x7fc00001, 0xff7fffff, 0xbf800001)),
+            ], False)),
+            ('v2f16', ('air.nextafter.v2f16', '<2 x half>', '<2 x i16>', 16, [
+                ((0x0000, 0x8001), (0xbc00, 0x3c00), (0x8001, 0x8000)),
+                ((0x7c55, 0x3c00), (0x3c00, 0xfc55), (0x7e55, 0xfe55)),
+            ], False)),
+        ):
+            with self.subTest(label):
+                check_bits(*args)
+
+        for label, body, inputs, outputs, decl in (
+            ('bf16-refused', '%a = bitcast i16 %x0 to bfloat\n%b = bitcast i16 %x1 to bfloat\n%v = call bfloat @air.nextafter.bf16(bfloat %a, bfloat %b)\n%r0 = bitcast bfloat %v to i16',
+             ['i16', 'i16'], ['i16'], 'declare bfloat @air.nextafter.bf16(bfloat, bfloat)'),
+            ('i32-refused', '%r0 = call i32 @air.nextafter.i32(i32 %x0, i32 %x1)',
+             [I, I], [I], 'declare i32 @air.nextafter.i32(i32, i32)'),
+        ):
+            with self.subTest(label), self.assertRaisesRegex(lab.Refused, 'is not supported'):
+                lab.compile(air.assemble(air.kernel(body, inputs, outputs, decl)), lab.COMPUTE)
+
     def test_unknown_function(self):
         with self.assertRaisesRegex(lab.Refused, r'air\.no_such_function\.f32'):
             self.evaluate('%r0 = call float @air.no_such_function.f32(float %x0)', [F], [F], [[1.0]], 'declare float @air.no_such_function.f32(float)')
