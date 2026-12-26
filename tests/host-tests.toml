@@ -950,6 +950,11 @@ paths = ["userland/stylus/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/stylus/tests/pen_session.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "pen-charger-watch"
+paths = ["userland/stylus/"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/stylus/tests/pen_charger_watch.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "osk-policy"
 paths = ["userland/osk/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/osk/tests/osk_policy.cpp -o $OUT/t && $OUT/t"

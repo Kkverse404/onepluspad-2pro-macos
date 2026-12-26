@@ -4,7 +4,13 @@
 #import <AppKit/AppKit.h>
 #import <CoreBluetooth/CoreBluetooth.h>
 #include <IOKit/IOKitLib.h>
+#include <IOKit/IOMessage.h>
+#include "PenChargerWatch.h"
 #include "PenSession.h"
+
+// <IOKit/IOTypes.h> defines io_object_t/io_service_t as mach_port_t (IO_OBJECT_NULL == 0) and <mach/port.h> as uint32_t.
+_Static_assert(sizeof(io_object_t) == sizeof(uint32_t) && sizeof(io_service_t) == sizeof(uint32_t) && IO_OBJECT_NULL == 0,
+               "PenChargerWatch.h stores io_object_t/io_service_t handles as uint32_t");
 
 // Bluetooth Core 5.4, Vol 3, Part C, Appendix A: scan_fast_period, the window of a scan the user started.
 static const NSTimeInterval kScanSeconds = 30.72;
@@ -35,11 +41,31 @@ static void cursorToPanel(void) {
 
 @interface Pen : NSObject <NSApplicationDelegate, CBCentralManagerDelegate, CBPeripheralDelegate>
 - (void)dockChanged;
+- (BOOL)addInterestForCharger:(io_service_t)service handle:(io_object_t *)out;
+- (void)chargerMessage:(io_service_t)service type:(natural_t)type;
+- (void)drainChargerIterator:(io_iterator_t)iterator notifyDock:(BOOL)notifyDock;
 @end
 
+static void releaseChargerAction(PenChargerWatchAction action) {
+    if (action.releaseInterest) IOObjectRelease((io_object_t)action.releaseInterest);
+    if (action.releaseCharger) IOObjectRelease((io_object_t)action.releaseCharger);
+    if (action.releaseExtra) IOObjectRelease((io_object_t)action.releaseExtra);
+}
+
+static bool addChargerInterest(uint32_t service, uint32_t *interest, void *ctx) {
+    io_object_t handle = IO_OBJECT_NULL;
+    const BOOL ok = [(__bridge Pen *)ctx addInterestForCharger:(io_service_t)service handle:&handle];
+    *interest = (uint32_t)handle;
+    return ok;
+}
+
 static void chargerMessage(void *pen, io_service_t service, natural_t type, void *argument) {
-    (void)service, (void)type, (void)argument;
-    [(__bridge Pen *)pen dockChanged];
+    (void)argument;
+    [(__bridge Pen *)pen chargerMessage:service type:type];
+}
+
+static void chargerMatched(void *pen, io_iterator_t iterator) {
+    [(__bridge Pen *)pen drainChargerIterator:iterator notifyDock:YES];
 }
 
 @implementation Pen {
@@ -50,17 +76,25 @@ static void chargerMessage(void *pen, io_service_t service, natural_t type, void
     NSTimer *scanEnd;
     NSString *stage, *failure;
     unsigned acknowledged;
-    io_service_t charger;
-    io_object_t interest;
+    IONotificationPortRef port;
+    io_iterator_t chargerIter;
+    PenChargerWatch chargerWatch;
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     (void)note;
     stage = @"no pen yet";
-    charger = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ErhaiPenCharger"));
-    IONotificationPortRef port = IONotificationPortCreate(kIOMainPortDefault);
-    IONotificationPortSetDispatchQueue(port, dispatch_get_main_queue());
-    IOServiceAddInterestNotification(port, charger, kIOGeneralInterest, chargerMessage, (__bridge void *)self, &interest);
+    port = IONotificationPortCreate(kIOMainPortDefault);
+    if (port) IONotificationPortSetDispatchQueue(port, dispatch_get_main_queue());
+    CFMutableDictionaryRef matching = port ? IOServiceMatching("ErhaiPenCharger") : NULL;
+    if (matching && IOServiceAddMatchingNotification(port, kIOFirstMatchNotification, matching, chargerMatched,
+                                                     (__bridge void *)self, &chargerIter) == KERN_SUCCESS) {
+        [self drainChargerIterator:chargerIter notifyDock:NO];
+    } else {
+        NSLog(@"ErhaiPen: charger notification setup failed");
+        if (port) IONotificationPortDestroy(port);
+        port = NULL;
+    }
     [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceDidWakeNotification object:nil queue:nil
                                                             usingBlock:^(NSNotification *n) { (void)n; [self send:penActivate(&self->session)]; }];
     [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskTabletProximity handler:^(NSEvent *event) {
@@ -94,20 +128,49 @@ static void chargerMessage(void *pen, io_service_t service, natural_t type, void
     } forKey:@"State"];
 }
 
+- (BOOL)addInterestForCharger:(io_service_t)service handle:(io_object_t *)out {
+    return IOServiceAddInterestNotification(port, service, kIOGeneralInterest, chargerMessage, (__bridge void *)self, out) == KERN_SUCCESS;
+}
+
+- (void)drainChargerIterator:(io_iterator_t)iterator notifyDock:(BOOL)notifyDock {
+    bool refresh = false;
+    for (io_service_t service; (service = IOIteratorNext(iterator));) {
+        const PenChargerWatchAction action = penChargerWatchMatch(&chargerWatch, (uint32_t)service, addChargerInterest,
+                                                                  (__bridge void *)self);
+        releaseChargerAction(action);
+        refresh |= action.refresh;
+    }
+    if (notifyDock && refresh) [self dockChanged];
+}
+
+- (void)chargerMessage:(io_service_t)service type:(natural_t)type {
+    const PenChargerWatchEvent event = type == kIOMessageServiceIsTerminated ? PenChargerWatchEventTerminated
+                                     : type == kIOMessageServicePropertyChange ? PenChargerWatchEventPropertyChange
+                                     : PenChargerWatchEventIgnored;
+    const PenChargerWatchAction action = penChargerWatchMessage(&chargerWatch, (uint32_t)service, event);
+    releaseChargerAction(action);
+    if (action.refresh) [self dockChanged];
+}
+
 - (void)send:(PenFrames)out {
     NSNumber *choice = [NSUserDefaults.standardUserDefaults objectForKey:@"ScanType"];
     const int type = penScanType(session.docked, choice ? choice.intValue : -1, session.type);
-    io_service_t touch = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ErhaiTouchHID"));
-    IORegistryEntrySetCFProperty(touch, CFSTR("ErhaiPenType"), (__bridge CFNumberRef)@(type));
-    IORegistryEntrySetCFProperty(touch, CFSTR("ErhaiPenInUse"), penInUse(&session, type) ? kCFBooleanTrue : kCFBooleanFalse);
-    IOObjectRelease(touch);
+    CFMutableDictionaryRef matching = IOServiceMatching("ErhaiTouchHID");
+    io_service_t touch = matching ? IOServiceGetMatchingService(kIOMainPortDefault, matching) : 0;
+    if (touch) {
+        IORegistryEntrySetCFProperty(touch, CFSTR("ErhaiPenType"), (__bridge CFNumberRef)@(type));
+        IORegistryEntrySetCFProperty(touch, CFSTR("ErhaiPenInUse"), penInUse(&session, type) ? kCFBooleanTrue : kCFBooleanFalse);
+        IOObjectRelease(touch);
+    }
     for (unsigned i = 0; i < out.count; ++i)
         [peer writeValue:[NSData dataWithBytes:out.frame[i].bytes length:out.frame[i].size]
             forCharacteristic:commands type:CBCharacteristicWriteWithResponse];
 }
 
 - (void)dockChanged {
-    NSDictionary *state = CFBridgingRelease(IORegistryEntryCreateCFProperty(charger, CFSTR("PenCharger"), NULL, 0));
+    NSDictionary *state = chargerWatch.charger
+        ? CFBridgingRelease(IORegistryEntryCreateCFProperty((io_service_t)chargerWatch.charger, CFSTR("PenCharger"), NULL, 0))
+        : nil;
     const bool docked = [state[@"Attached"] boolValue];
     if (docked == session.docked) return;
     [self send:penDock(&session, docked)];

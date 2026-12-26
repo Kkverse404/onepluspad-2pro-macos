@@ -33,11 +33,12 @@ static int preference(CFStringRef key, int missing) {
 }
 
 static bool docked(void) {
-    io_service_t charger = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ErhaiPenCharger"));
-    CFDictionaryRef state = IORegistryEntryCreateCFProperty(charger, CFSTR("PenCharger"), NULL, 0);
+    CFMutableDictionaryRef matching = IOServiceMatching("ErhaiPenCharger");
+    io_service_t charger = matching ? IOServiceGetMatchingService(kIOMainPortDefault, matching) : 0;
+    CFDictionaryRef state = charger ? IORegistryEntryCreateCFProperty(charger, CFSTR("PenCharger"), NULL, 0) : NULL;
     const bool attached = state && number(CFDictionaryGetValue(state, CFSTR("Attached")), 0) == 1;
     if (state) CFRelease(state);
-    IOObjectRelease(charger);
+    if (charger) IOObjectRelease(charger);
     return attached;
 }
 
@@ -104,7 +105,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Usage: erhai-pen status|on [1-6]|off\n");
         return 2;
     }
-    io_service_t touch = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ErhaiTouchHID"));
+    CFMutableDictionaryRef matching = IOServiceMatching("ErhaiTouchHID");
+    io_service_t touch = matching ? IOServiceGetMatchingService(kIOMainPortDefault, matching) : 0;
     if (!touch) {
         fprintf(stderr, "Touch controller unavailable\n");
         return 1;
