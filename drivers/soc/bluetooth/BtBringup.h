@@ -203,7 +203,15 @@ inline bool sePoll(const Port &p, uint32_t off, uint32_t mask, bool set, unsigne
 }
 }  // namespace detail
 
-// Hands each decoded event to the queue (oldest dropped when full), counts IBS bytes and other packets.
+inline bool isSyncSetupEvent(const uint8_t *pkt, size_t len)
+{
+  CommandComplete cc;
+  CommandStatus cs;
+  return parseCommandComplete(pkt, len, cc) || parseCommandStatus(pkt, len, cs) ||
+         (len >= 3 && pkt[0] == kEvHardwareError);
+}
+
+// Hands each decoded event to the queue, evicting the oldest unsolicited event first and preserving synchronous setup events when full.
 inline void portFeed(Port &p, const uint8_t *bytes, size_t n)
 {
   if (p.raw) {
@@ -220,7 +228,31 @@ inline void portFeed(Port &p, const uint8_t *bytes, size_t n)
       return;
     }
     if (p.evCount == Port::kQueue) {
-      p.evHead = (p.evHead + 1) % Port::kQueue;
+      unsigned offset = Port::kQueue;
+      for (unsigned i = 0; i < Port::kQueue; ++i) {
+        const unsigned slot = (p.evHead + i) % Port::kQueue;
+        if (!isSyncSetupEvent(p.ev[slot], p.evLen[slot])) {
+          offset = i;
+          break;
+        }
+      }
+      if (offset == Port::kQueue) {
+        if (!isSyncSetupEvent(pkt, len)) {
+          ++p.droppedPackets;
+          return;
+        }
+        p.evHead = (p.evHead + 1) % Port::kQueue;
+      } else if (offset == 0) {
+        p.evHead = (p.evHead + 1) % Port::kQueue;
+      } else {
+        for (unsigned i = offset; i + 1 < Port::kQueue; ++i) {
+          const unsigned dst = (p.evHead + i) % Port::kQueue;
+          const unsigned src = (p.evHead + i + 1) % Port::kQueue;
+          const uint16_t moved = p.evLen[src];
+          for (size_t j = 0; j < moved; ++j) p.ev[dst][j] = p.ev[src][j];
+          p.evLen[dst] = moved;
+        }
+      }
       --p.evCount;
       ++p.droppedPackets;
     }

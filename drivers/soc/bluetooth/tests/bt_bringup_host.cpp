@@ -829,6 +829,183 @@ static void testRsc()
   CHECK(vrmSend(rsc, io, 0, cmds, 1, res) == -22 && vrmSend(rsc, io, 0x30100, cmds, 4, res) == -22);
 }
 
+static void testSetupEventRingPreservesControlEvents()
+{
+  uint64_t now = 0;
+  Hw hw{};
+  hw.ctx = &now;
+  hw.read = [](void *, unsigned, uint32_t) -> uint32_t { return 0; };
+  hw.udelay = [](void *c, unsigned us) { *static_cast<uint64_t *>(c) += us; };
+  hw.nowUs = [](void *c) { return *static_cast<uint64_t *>(c); };
+
+  auto appendEvent = [](std::vector<uint8_t> &wire, const std::vector<uint8_t> &event) {
+    wire.push_back(kH4Event);
+    wire.insert(wire.end(), event.begin(), event.end());
+  };
+  auto popAndCheck = [&](Port &p, const std::vector<uint8_t> &expected) {
+    uint8_t out[sizeof p.ev[0]] = {};
+    const int n = portEvent(p, out, sizeof out, 1);
+    CHECK(n == static_cast<int>(expected.size()));
+    CHECK(n >= 0 && std::memcmp(out, expected.data(), expected.size()) == 0);
+  };
+
+  const uint16_t opcode = 0x1234;
+  const uint8_t ccPayload = 0xa5;
+
+  auto runWait = [&](uint8_t code, int expected, uint8_t value) {
+    Port p{};
+    p.hw = &hw;
+    PortSetup ps{&p, nullptr};
+    SetupIo io = portSetupIo(ps);
+    SetupOptions setupOptions;
+    SetupResult result;
+    detail::Setup wait{io, setupOptions, result, {}, {}};
+
+    std::vector<uint8_t> wire;
+    if (code == kEvCommandComplete) {
+      appendEvent(wire, {kEvCommandComplete, 5, 1, static_cast<uint8_t>(opcode),
+                         static_cast<uint8_t>(opcode >> 8), 0, ccPayload});
+    } else if (code == kEvCommandStatus) {
+      appendEvent(wire, {kEvCommandStatus, 4, value, 1, static_cast<uint8_t>(opcode),
+                         static_cast<uint8_t>(opcode >> 8)});
+    } else {
+      appendEvent(wire, {kEvHardwareError, 1, value});
+    }
+    for (uint8_t i = 0; i < 5; ++i) {
+      wire.push_back(kH4Event);
+      wire.push_back(kEvVendor);
+      wire.push_back(1);
+      wire.push_back(i);
+    }
+
+    portFeed(p, wire.data(), wire.size());
+
+    CommandComplete cc;
+    CHECK(wait.waitFor(opcode, cc, 1) == expected);
+    CHECK(p.droppedPackets == 2);
+    CHECK(result.unmatched == 0);
+    if (code == kEvCommandComplete)
+      CHECK(cc.opcode == opcode && cc.retLen == 2 && cc.ret[0] == 0 && cc.ret[1] == ccPayload);
+    if (code == kEvCommandStatus) CHECK(result.lastStatus == value);
+    if (code == kEvHardwareError) CHECK(result.hardwareError == value);
+  };
+
+  runWait(kEvCommandComplete, kSetupOk, 0);
+  runWait(kEvCommandStatus, kSetupStatus, 0x7f);
+  runWait(kEvHardwareError, kSetupHardwareError, 0x42);
+
+  const std::vector<uint8_t> unsolicitedA{kEvVendor, 1, 0xa1};
+  const std::vector<uint8_t> cc1{kEvCommandComplete, 3, 1, 0x01, 0x10};
+  const std::vector<uint8_t> unsolicitedB{kEvVendor, 1, 0xb2};
+  const std::vector<uint8_t> unsolicitedC{kEvVendor, 1, 0xc3};
+  const std::vector<uint8_t> unsolicitedD{kEvVendor, 1, 0xd4};
+
+  Port fifo{};
+  fifo.hw = &hw;
+  std::vector<uint8_t> wire;
+  appendEvent(wire, unsolicitedA);
+  appendEvent(wire, cc1);
+  appendEvent(wire, unsolicitedB);
+  appendEvent(wire, unsolicitedC);
+  portFeed(fifo, wire.data(), wire.size());
+
+  wire.clear();
+  appendEvent(wire, unsolicitedD);
+  portFeed(fifo, wire.data(), wire.size());
+
+  CHECK(fifo.evCount == 4 && fifo.droppedPackets == 1);
+  popAndCheck(fifo, cc1);
+  popAndCheck(fifo, unsolicitedB);
+  popAndCheck(fifo, unsolicitedC);
+  popAndCheck(fifo, unsolicitedD);
+
+  // Mid-ring eviction (offset > 0) with non-zero evHead wraparound preserves exact FIFO order.
+  fifo = Port{};
+  fifo.hw = &hw;
+  wire.clear();
+  appendEvent(wire, unsolicitedA);
+  appendEvent(wire, cc1);
+  appendEvent(wire, unsolicitedB);
+  appendEvent(wire, unsolicitedC);
+  portFeed(fifo, wire.data(), wire.size());
+  popAndCheck(fifo, unsolicitedA);   // evHead is now 1, queue = [cc1, unsolicitedB, unsolicitedC]
+  wire.clear();
+  appendEvent(wire, unsolicitedD);   // queue full: [cc1, unsolicitedB, unsolicitedC, unsolicitedD]
+  appendEvent(wire, {kEvVendor, 1, 0xe5});   // evicts unsolicitedB at offset 1 across ring wraparound
+  portFeed(fifo, wire.data(), wire.size());
+  CHECK(fifo.evCount == 4 && fifo.droppedPackets == 1);
+  popAndCheck(fifo, cc1);
+  popAndCheck(fifo, unsolicitedC);
+  popAndCheck(fifo, unsolicitedD);
+  popAndCheck(fifo, {kEvVendor, 1, 0xe5});
+
+  const std::vector<uint8_t> cc2{kEvCommandComplete, 3, 1, 0x02, 0x10};
+  const std::vector<uint8_t> cs3{kEvCommandStatus, 4, 1, 1, 0x03, 0x10};
+  const std::vector<uint8_t> hw4{kEvHardwareError, 1, 0x04};
+  const std::vector<uint8_t> unsolicitedE{kEvVendor, 1, 0xe5};
+  const std::vector<uint8_t> cc5{kEvCommandComplete, 3, 1, 0x05, 0x10};
+
+  fifo = Port{};
+  fifo.hw = &hw;
+  wire.clear();
+  appendEvent(wire, cc1);
+  appendEvent(wire, cc2);
+  appendEvent(wire, cs3);
+  appendEvent(wire, hw4);
+  portFeed(fifo, wire.data(), wire.size());
+
+  wire.clear();
+  appendEvent(wire, unsolicitedE);
+  portFeed(fifo, wire.data(), wire.size());
+
+  CHECK(fifo.evCount == 4 && fifo.droppedPackets == 1);
+  popAndCheck(fifo, cc1);
+  popAndCheck(fifo, cc2);
+  popAndCheck(fifo, cs3);
+  popAndCheck(fifo, hw4);
+
+  fifo = Port{};
+  fifo.hw = &hw;
+  wire.clear();
+  appendEvent(wire, cc1);
+  appendEvent(wire, cc2);
+  appendEvent(wire, cs3);
+  appendEvent(wire, hw4);
+  portFeed(fifo, wire.data(), wire.size());
+
+  wire.clear();
+  appendEvent(wire, cc5);
+  portFeed(fifo, wire.data(), wire.size());
+
+  CHECK(fifo.evCount == 4 && fifo.droppedPackets == 1);
+  popAndCheck(fifo, cc2);
+  popAndCheck(fifo, cs3);
+  popAndCheck(fifo, hw4);
+  popAndCheck(fifo, cc5);
+
+  // Truncated/malformed control events rejected by Setup::waitFor() must not be protected over valid ones.
+  const std::vector<uint8_t> truncCc{kEvCommandComplete, 1, 0x00};
+  const std::vector<uint8_t> truncHw{kEvHardwareError, 0};
+  const std::vector<uint8_t> truncCs{kEvCommandStatus, 1, 0x00};
+  fifo = Port{};
+  fifo.hw = &hw;
+  wire.clear();
+  appendEvent(wire, truncCc);
+  appendEvent(wire, cc1);
+  appendEvent(wire, truncHw);
+  appendEvent(wire, truncCs);
+  appendEvent(wire, unsolicitedA);
+  appendEvent(wire, cc2);
+  appendEvent(wire, cs3);
+  appendEvent(wire, hw4);
+  portFeed(fifo, wire.data(), wire.size());
+  CHECK(fifo.evCount == 4 && fifo.droppedPackets == 4);
+  popAndCheck(fifo, cc1);
+  popAndCheck(fifo, cc2);
+  popAndCheck(fifo, cs3);
+  popAndCheck(fifo, hw4);
+}
+
 int main()
 {
   testSuccess(false);
@@ -839,6 +1016,7 @@ int main()
   testFaults();
   testRsc();
   testRawBackpressure();
+  testSetupEventRingPreservesControlEvents();
   testAddress();
   if (failures) {
     std::printf("bt_bringup_host: %d failure(s)\n", failures);
