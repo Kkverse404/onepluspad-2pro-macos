@@ -42,7 +42,7 @@ enum {
     S_SIZES, S_CHANGE, S_LINUX_LATER, S_MINUTES, S_HOLD, S_STARTING, S_INSTALLING, S_UPDATING, S_RESTORING, S_ETA_MIN,
     S_ETA_LESS, S_CHARGER, S_DONE, S_RESTORED, S_DONE_INSTALLER, S_INSTALLER_REBOOT_NOTE, S_REBOOT, S_REBOOT_ANDROID,
     S_REBOOT_MENU, S_REBOOT_IN, S_UNMARKED, S_CHECK_UPDATE, S_CHECKING, S_UP_TO_DATE, S_CHECK_ERR, S_ERR_TITLE, S_ERR_STEP,
-    S_ERR_HELP_LOG, S_ERR_HELP, S_RETRY, S_POWEROFF, S_COUNT
+    S_ERR_HELP_LOG, S_ERR_HELP, S_RETRY, S_POWEROFF, S_HOST_BUSY_TITLE, S_HOST_BUSY_NOTE, S_COUNT
 };
 
 static const char *const STR[S_COUNT][2] = {
@@ -148,6 +148,9 @@ static const char *const STR[S_COUNT][2] = {
                      "Please open an issue at " REPO_URL "/issues with the reason above." },
     [S_RETRY] = { "重试", "Try again" },
     [S_POWEROFF] = { "关机", "Power off" },
+    [S_HOST_BUSY_TITLE] = { "电脑正在操作这台平板", "A computer is working on this tablet" },
+    [S_HOST_BUSY_NOTE] = { "请在电脑上查看进度，完成前不要关机。",
+                           "Follow progress on the computer. Do not power off until it finishes." },
 };
 
 struct name { const char *id, *zh, *en; };
@@ -1430,6 +1433,19 @@ static void build_error(const cJSON *m)
     button(row, 400, 150, T(S_POWEROFF), 0, on_action, "poweroff");
 }
 
+/* ---- host busy ---- */
+
+static void build_host_busy(void)
+{
+    lv_obj_t *card = box(root, 0, 0, 2200, LV_SIZE_CONTENT, C_IDLE, C_BDR, 2, 40);
+    lv_obj_set_style_pad_all(card, 96, 0);
+    lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(card, 28, 0);
+    lv_obj_align(card, LV_ALIGN_CENTER, 0, 10);
+    text(card, T(S_HOST_BUSY_TITLE), F96, C_FG, 2008);
+    text(card, T(S_HOST_BUSY_NOTE), F52, C_MUTED, 2008);
+}
+
 /* ---- dispatch ---- */
 
 static void draw(const cJSON *m, int entering)
@@ -1462,6 +1478,8 @@ static void draw(const cJSON *m, int entering)
         build_done(m);
     else if (!strcmp(s, "error"))
         build_error(m);
+    else if (!strcmp(s, "host_busy"))
+        build_host_busy();
 }
 
 static void redraw_now(void *unused)
@@ -1498,6 +1516,10 @@ void ui_show(cJSON *m)
         } else if (!strcmp(s, "confirm")) {
             hold_fired = 0;
             hold_start = 0;
+        } else if (!strcmp(s, "host_busy")) {
+            countdown = 0;
+            hold_start = 0;
+            hold_fired = 0;
         }
     }
     if (!strcmp(s, "done")) {

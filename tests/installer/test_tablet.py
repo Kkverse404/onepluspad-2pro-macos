@@ -1255,6 +1255,7 @@ class Protocol(unittest.TestCase):
         'progress': {'mode': str, 'percent': int, 'eta_s': (int, type(None)), 'steps': list},
         'done': {'mode': str, 'reboot_in': int, 'reserved': list, 'unmarked': bool},
         'error': {'step': str, 'detail': str, 'log': (str, type(None))},
+        'host_busy': {},
     }
     DEVICE = {'model': str, 'ram_gb': int, 'disk_gb': int, 'battery': (int, type(None)), 'charging': bool,
               'systems': list}
@@ -1405,7 +1406,7 @@ class Protocol(unittest.TestCase):
 
     def test_account_only_when_seeding_data(self):
         server = setup.Server(lambda line: None, mark=lambda: None)
-        server.probe = mock.Mock()
+        server.probe = mock.Mock(**{'path.return_value.exists.return_value': False})
         server.layouts = lambda: dict(screen='layouts')
         server.confirm = lambda: dict(screen='confirm')
         server.online = lambda: True
@@ -1437,6 +1438,84 @@ class Protocol(unittest.TestCase):
         error = self.check(sent[-1])
         self.assertEqual((error['screen'], error['step']), ('error', 'check'))
         self.assertIn('erhai-net', error['detail'])
+
+    def test_host_busy_blocks_start_dispatch_connect_run_and_checked(self):
+        sent = []
+        calls = []
+        reboots = []
+        busy = [True]
+
+        class Marker:
+            def exists(self):
+                return busy[0]
+
+        class Probe:
+            def connect(self):
+                calls.append('connect')
+
+            def path(self, path):
+                calls.append(('path', path))
+                return Marker()
+
+            def read_esp(self):
+                calls.append('read_esp')
+                return {}
+
+        probe = Probe()
+        makes = []
+        server = setup.Server(sent.append, reboot=reboots.append,
+                              mark=lambda: calls.append('mark'))
+
+        def make(mode, **kwargs):
+            makes.append(mode)
+            return probe
+
+        server.make = make
+        server.start()
+        self.assertEqual([self.check(line) for line in sent], [{'screen': 'host_busy'}])
+        self.assertEqual(makes, ['install'])
+        self.assertNotIn('connect', calls)
+        self.assertNotIn('read_esp', calls)
+        self.assertIsNone(server.progress)
+        self.assertEqual(server.history, [])
+
+        for action in ('mode', 'confirm', 'reboot', 'poweroff', 'back', 'retry', 'check_update'):
+            server.handle(dict(action=action, value='install') if action == 'mode' else dict(action=action))
+        server.handle(dict(action='lang', value='en'))
+        self.assertEqual(server.lang, 'en')
+        self.assertEqual(reboots, [])
+
+        server.new_progress = lambda: self.fail('host_busy created progress')
+        server.show_progress = lambda: self.fail('host_busy showed progress')
+        server.flush_log = lambda: self.fail('host_busy flushed the log')
+        server.mode = 'install'
+        server.run()
+
+        server.checking = threading.current_thread()
+        server.checked(None, None)
+        self.assertTrue(all(self.check(line) == {'screen': 'host_busy'} for line in sent))
+
+        # A host marker appearing while erhai-net connect is in flight stops connect() before check_for_update/confirm.
+        busy[0] = False
+        server.mode = 'check-update'
+        wifi_screen = server.wifi(networks=[])
+        server.history = [wifi_screen]
+        server.check_for_update = lambda: self.fail('host_busy started check_for_update')
+        server.confirm = lambda: self.fail('host_busy built confirm')
+
+        def join_while_host_arrives(*args):
+            busy[0] = True
+            return ''
+
+        server.erhai_net = join_while_host_arrives
+        before_connect = len(sent)
+        server.handle(dict(action='wifi_connect', ssid='home', psk='pw', proxy=''))
+        connect_msgs = [self.check(line) for line in sent[before_connect:]]
+        self.assertEqual([m['screen'] for m in connect_msgs], ['wifi', 'host_busy'])
+        self.assertEqual(connect_msgs[0]['connecting'], 'home')
+        self.assertEqual(server.history, [connect_msgs[0]])
+        self.assertNotIn('connect', calls)
+        self.assertNotIn('read_esp', calls)
 
     def test_an_error_shows_the_step_and_retry_carries_on(self):
         flows = TabletFlows('test_low_battery_without_charger_stops_before_any_write')
@@ -1487,11 +1566,13 @@ class Protocol(unittest.TestCase):
         driven = shell.path(setup.HOST)
         driven.touch()
         before = list(t.events)
+        sent_before = len(sent)
         server.handle(dict(action='confirm'))
         server.worker.join()
-        self.assertEqual((json.loads(sent[-1])['screen'], t.events), ('error', before))
-        self.assertIn('over USB', json.loads(sent[-1])['detail'])
+        self.assertEqual([json.loads(line) for line in sent[sent_before:]], [{'screen': 'host_busy'}])
+        self.assertEqual(t.events, before)
         server.handle(dict(action='back'))
+        self.assertEqual(json.loads(sent[-1]), {'screen': 'host_busy'})
         driven.unlink()
         server.handle(dict(action='confirm'))
         server.worker.join()

@@ -19,7 +19,7 @@ import traceback
 import urllib.request
 
 import tablet
-from layout import GIB, LAYOUT_SYSTEMS, LAYOUTS, LEAST_GIB, need, plan, shares
+from layout import GIB, LAYOUT_SYSTEMS, LAYOUTS, LEAST_GIB, plan, shares
 import seed_settings  # in image/, which main puts on the path
 
 RELEASE = Path('/opt/erhai/release.json')
@@ -193,7 +193,7 @@ class Server(tablet.Events):
     def send(self, message, remember=True):
         with self.lock:
             self.send_line(json.dumps(message, separators=(',', ':')))
-        if remember and message['screen'] not in ('progress', 'error'):
+        if remember and message['screen'] not in ('progress', 'error', 'host_busy'):
             if not self.history or self.history[-1]['screen'] != message['screen']:
                 self.history.append(message)
             else:
@@ -211,10 +211,21 @@ class Server(tablet.Events):
 
     # The tablet.
 
+    def host_busy(self):
+        path = getattr(self.probe, 'path', None)
+        return bool(path and path(HOST).exists())
+
+    def show_host_busy(self):
+        self.report('Host busy over USB')
+        self.send(dict(screen='host_busy'))
+
     def start(self):
         with contextlib.redirect_stdout(self.log):
             try:
                 self.probe = self.make('install', **self.options)
+                if self.host_busy():
+                    self.show_host_busy()
+                    return
                 self.probe.connect()
                 self.esp = self.probe.read_esp()
                 self.esp_ready = bool(self.esp)
@@ -270,6 +281,9 @@ class Server(tablet.Events):
         if self.checking is not threading.current_thread():   # the user has gone on
             return
         self.checking = None
+        if self.host_busy():
+            self.show_host_busy()
+            return
         own = self.release.get('version')
         if failure:
             self.show_check('error', detail=failure)
@@ -372,6 +386,9 @@ class Server(tablet.Events):
                 self.report(f'HTTP proxy: {error}')
                 self.send(self.wifi(error='proxy'))
                 return
+        if self.host_busy():
+            self.show_host_busy()
+            return
         # Back from the next screen shows the list, not the connection that has finished.
         self.history[-1] = self.wifi()
         if self.mode == 'check-update':
@@ -474,11 +491,12 @@ class Server(tablet.Events):
     # The transaction.
 
     def run(self):
+        if self.host_busy():
+            self.show_host_busy()
+            return
         self.progress = self.new_progress()
         self.show_progress()
         try:
-            need(not self.probe.path(HOST).exists(), 'A computer is working on this tablet over USB (tools/install). '
-                 'Finish there, or restart the tablet to install here')
             with contextlib.redirect_stdout(self.log):
                 options = dict(self.options, events=self)
                 options['layout'] = self.layout
@@ -537,8 +555,12 @@ class Server(tablet.Events):
         if kind == 'lang':
             # The interface switches by itself; the language goes into the log only.
             self.lang = action.get('value', self.lang)
-            return
+            if not self.host_busy():
+                return
         self.checking = None   # any other action leaves the welcome screen, or asks anew
+        if self.host_busy():
+            self.show_host_busy()
+            return
         if kind == 'check_update':
             self.mode = 'check-update'
             self.change = self.target_release = None
