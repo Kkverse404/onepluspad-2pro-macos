@@ -422,6 +422,15 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 '''
 
 [[test]]
+name = "audio-pcm-smmu-rollback"
+paths = ["boards/erhai/board.toml", "drivers/soc/audio/board-header.py", "drivers/soc/audio/StreamMap.h", "drivers/soc/audio/PcmDma.cpp", "drivers/soc/audio/tests/pcm_smmu_rollback.cpp", "drivers/soc/wifi/Sm8750Wifi/WifiSmmuWindow.h"]
+run = '''
+python3 drivers/soc/audio/board-header.py boards/erhai/board.toml "$OUT/ErhaiAudioBoard.h"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -Idrivers/soc/audio drivers/soc/audio/tests/pcm_smmu_rollback.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "audio-recovery"
 paths = ["drivers/soc/audio/", "boards/erhai/board.toml"]
 run = '''
