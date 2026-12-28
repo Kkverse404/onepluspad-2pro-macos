@@ -15,6 +15,13 @@ void disarmHall();
 bool consumeHallIrq();
 unsigned hallIrqCount();
 int hallOpen();
+template <class Owner>
+bool publishInitialHall(Owner *owner, int hall)
+{
+    if (owner == nullptr || hall < 0 || hall > 1) return false;
+    return owner->setProperty("erhai-keyboard-hall", uint64_t(hall), 32);
+}
+
 bool start(IOService *owner);
 void power(bool enabled);
 bool stop();

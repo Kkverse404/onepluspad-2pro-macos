@@ -27,6 +27,12 @@ static constexpr uint32_t kFallbackPollMs = 20;
 // Linux drivers/input/touchscreen/nt36536/nt36536.c 2 ms frame yield when latched burst exceeds 8 frames.
 static constexpr uint32_t kDrainYieldMs = 2;
 
+// A hall value of zero is the only closed-cover reading. Missing and unknown values remain open.
+constexpr bool touchSleepRequested(bool displayDark, bool systemAsleep, int hallOpen)
+{
+    return displayDark || systemAsleep || hallOpen == 0;
+}
+
 struct TouchWakeMachine {
     WakePhase phase = WakePhase::Active;
     bool forceReload = false;

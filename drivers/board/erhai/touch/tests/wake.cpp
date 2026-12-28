@@ -82,6 +82,14 @@ struct FakeTouchHw {
 int main()
 {
     using namespace sm8750touch;
+    // The three independent sleep requests share one gate. A missing or unknown hall value is open.
+    assert(touchSleepRequested(false, false, 0));
+    assert(!touchSleepRequested(false, false, 1));
+    assert(!touchSleepRequested(false, false, -1));
+    assert(!touchSleepRequested(false, false, 2));
+    assert(touchSleepRequested(true, false, 1));
+    assert(touchSleepRequested(false, true, 1));
+
 
     // 1. Display sleep -> wake after panel reset (SRAM lost) + latched falling edges:
     //    pauses cleanly on sleep, reloads cascade firmware on wake, drains latched edges,
@@ -191,6 +199,15 @@ int main()
         assert(m.phase == WakePhase::Active && hw.irqArmed && hw.frameReads == 0);
         // IRQ-down fallback interval remains distinct from live Active.
         assert(m.step(hw, false, false) == kFallbackPollMs && hw.frameReads == 0);
+    }
+
+    {
+        FakeTouchHw hw;
+        TouchWakeMachine m;
+        assert(m.step(hw, touchSleepRequested(false, false, 0), true) == kAsleepWaitMs);
+        assert(m.phase == WakePhase::Asleep && hw.sleepCalls == 1 && hw.frameReads == 0);
+        assert(m.step(hw, touchSleepRequested(false, false, 1), true) == kActiveIdleWaitMs);
+        assert(m.phase == WakePhase::Active && hw.reloadCalls == 1 && hw.irqArmed);
     }
 
     return 0;

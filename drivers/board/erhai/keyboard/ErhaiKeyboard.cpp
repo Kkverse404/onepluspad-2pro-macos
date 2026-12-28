@@ -1287,6 +1287,7 @@ public:
             setProperty("CoverPhase","connector registers or IRQ unavailable");
             return false;
         }
+        erhaiuart::publishInitialHall(this, erhaiuart::hallOpen());
         uint32_t trace=0, sim=0;
         coverSession().traceTransfers=PE_parse_boot_argn("erhai-keyboard-trace",&trace,sizeof(trace)) && trace==1;
         if(PE_parse_boot_argn("erhai-keyboard-sim",&sim,sizeof(sim)) && sim==1) registerAttachSimSysctl();

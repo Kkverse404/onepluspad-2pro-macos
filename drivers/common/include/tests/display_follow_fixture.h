@@ -15,11 +15,13 @@
 using IOReturn = int;
 using UInt32 = uint32_t;
 using vm_size_t = size_t;
+constexpr UInt32 THREAD_UNINT = 0;
 
 // XNU IOKit/IOReturn.h (iokit_common_err(0x2c7)) and IOKit/IOMessage.h (iokit_common_msg(0x130)).
 constexpr IOReturn kIOReturnSuccess = 0;
 constexpr IOReturn kIOReturnUnsupported = static_cast<IOReturn>(0xe00002c7u);
 constexpr UInt32 kIOMessageServicePropertyChange = 0xe0000130u;
+constexpr UInt32 kIOMessageServiceIsTerminated = 0xe0000131u;
 
 class OSSymbol {};
 inline OSSymbol gIOPublishNotificationObj;
@@ -50,6 +52,13 @@ IOLockAlloc()
 	++host_iokit::liveLocks;
 	return new IOLock{};
 }
+
+inline int
+IOLockSleep(IOLock *, void *, UInt32) { return 0; }
+inline void
+IOLockWakeup(IOLock *, void *, bool) {}
+inline void
+IOSleep(unsigned) {}
 
 inline void
 IOLockFree(IOLock *lock)
