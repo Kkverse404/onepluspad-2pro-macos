@@ -3,6 +3,7 @@
 #include "GpuDesk.h"
 #include "ErhaiGpuInputs.h"
 #include "A830Suspend.h"
+#include "A830Governor.h"
 #include "Adreno830OppMax.h"
 #include "../../thermal/ThermalEnvelope.h"
 
@@ -38,6 +39,100 @@ struct GovernedDesk {
     }
     Desk &settled(const Desk::Load &load) {desk.run(&load,1000);desk.count();desk.run(&load,5000);return desk;}
 };
+
+// Frame completions and 16 ms DCVS ticks run on independent clocks.
+struct GovernorCadence {
+    static constexpr uint64_t Period=8333333,Window=16000000;
+    A830Governor governor;
+    uint64_t since=100000000,next=116000000;
+
+    uint32_t window(uint32_t busy=0,uint32_t khz=400000)
+    {
+        governor.window(next,khz,busy);
+        next+=Window;
+        return governor.khz();
+    }
+    void frame(uint64_t gap,bool tight=false)
+    {
+        since+=gap;
+        const uint64_t done=since+1000000;
+        while(next<=done) {
+            governor.window(next,400000,0);
+            next+=Window;
+        }
+        governor.frame(tight?1000000:400000,1100000,since,done,tight?done+1:since+Period,Period);
+    }
+    explicit GovernorCadence(unsigned apartFrames=8)
+    {
+        for(unsigned i=0;i<apartFrames;++i) {
+            frame(2*Period);
+            window();
+        }
+    }
+};
+
+static void testGovernorCadenceHysteresis()
+{
+    constexpr uint64_t period=GovernorCadence::Period;
+    constexpr uint32_t targetWork=400000*400/750;
+
+    for(unsigned closeFrames=1;closeFrames<=3;++closeFrames) {
+        GovernorCadence video;
+        for(unsigned i=0;i<closeFrames;++i) {
+            video.frame(period,true);
+            CHECK(video.window(400)==targetWork);
+        }
+    }
+
+    GovernorCadence video;
+    const uint64_t closeStart=video.since;
+    for(unsigned i=0;i<3;++i) {
+        video.frame(period,true);
+        CHECK(video.window(400)==targetWork);
+    }
+    CHECK(video.since-closeStart==3*period);
+    for(unsigned i=0;i<6;++i)video.window();
+    video.frame(period,true);
+    CHECK(video.since-closeStart==4*period); // +33,333,332 ns: close frame four exits unhurried mode.
+    CHECK(video.window(400)>=832000); // frame four publishes its tight deadline and clears unhurried_.
+    for(unsigned i=0;i<6;++i)video.window();
+    CHECK(video.window(400)==targetWork); // the retained frame vote has expired; work uses BusyTarget.
+    video.frame(period,true);
+    CHECK(video.window()>=832000); // the fifth close frame still meets 120 Hz independently.
+}
+
+static void testGovernorWindowGate()
+{
+    constexpr uint64_t apart=2*GovernorCadence::Period;
+    constexpr uint32_t targetWork=400000*400/750;
+
+    // A slow count alone does not enter unhurried mode at 400 permille until
+    // the eighth apart frame has completed and the next window is measured.
+    GovernorCadence entry(7);
+    CHECK(entry.window(400)==targetWork);
+    entry.frame(apart,true);
+    CHECK(entry.window(400)>=832000); // the entry gate remains below 500 permille.
+
+    // Once entered, 650 permille stays unhurried across the 500-900 interval
+    // and the aggregate work vote uses BusyTarget.
+    GovernorCadence stay;
+    CHECK(stay.window(650)==400000*650/750);
+    stay.frame(apart,true);
+    CHECK(stay.window(650)==400000*650/750); // the unhurried deadline is extended by one refresh.
+
+    // BusyFull clears unhurried mode, so the next close frame keeps its tight deadline.
+    GovernorCadence full;
+    CHECK(full.window(900)==800000);
+    full.frame(apart,true);
+    CHECK(full.window(900)>=832000);
+    for(unsigned i=0;i<6;++i)full.window(900);
+    for(unsigned i=0;i<6;++i)full.window(650);
+
+    // A cleared state does not re-enter merely because slow_ is still saturated.
+    CHECK(full.window(650)==400000*650/750);
+    full.frame(apart,true);
+    CHECK(full.window(650)>=832000);
+}
 
 static void testDisplayedFrames()
 {
@@ -381,6 +476,8 @@ int main()
     testSuspendFailures();
     testSlumberAfterFailure();
     testThermalVoteRounding();
+    testGovernorCadenceHysteresis();
+    testGovernorWindowGate();
     testDisplayedFrames();
     testIdleAndResume();
     testIdleRace();

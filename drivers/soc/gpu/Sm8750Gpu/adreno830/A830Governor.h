@@ -15,12 +15,12 @@ class A830Governor {
 public:
     enum : uint32_t {
         BusyTarget=750,                                /* permille: above it fewer seconds of a 120 Hz load reach 115 fps */
-        BusySlow=450,                                  /* of the slow frames': below half, where the same work fits in one refresh */
         BusyFull=900,                                  /* the window says nothing about how much more there is */
         FrameMargin=1100,
         Windows=6,                                     /* outlasts the pause that counts as idle: what a load asked for is there when it resumes */
         LateFrames=8,                                  /* in a row, for all the clock did */
         SlowFrames=8,                                  /* in a row, two refreshes apart or more */
+        HurryFrames=SlowFrames/2,                       /* isolated 1-3 close compositor frames, not sustained 120 Hz */
         ResumeKhz=700000,                              /* the desktop's full frame, 4 million cycles, inside a 120 Hz refresh */
     };
     static constexpr uint64_t GiveUpNs=1000000000;
@@ -36,9 +36,10 @@ public:
             for(Ask &ask:asks_)ask.frame=0;
         }
         __atomic_store_n(&deaf_,now<deaf_until_,__ATOMIC_RELEASE);
-        const bool slow=busy_permille<500 && __atomic_load_n(&slow_,__ATOMIC_ACQUIRE)>=SlowFrames;
+        const bool was_unhurried=__atomic_load_n(&unhurried_,__ATOMIC_ACQUIRE);
+        const bool slow=busy_permille<(was_unhurried?uint32_t(BusyFull):500u) && __atomic_load_n(&slow_,__ATOMIC_ACQUIRE)>=SlowFrames;
         __atomic_store_n(&unhurried_,slow,__ATOMIC_RELEASE);
-        const uint32_t target=slow?BusySlow:BusyTarget;
+        const uint32_t target=BusyTarget;
         asks_[next_++%Windows]={busy_permille>=BusyFull?khz*2:uint32_t(uint64_t(khz)*busy_permille/target),frame};
     }
     /* A frame the display wanted by due, or else a period later. From one thread at a time, any. */
@@ -47,8 +48,15 @@ public:
         if(done<=since || !period)return;
         const bool apart=since-last_>=period*3/2;
         last_=since;
-        const uint32_t slow=apart?__atomic_load_n(&slow_,__ATOMIC_ACQUIRE)+1:0;
-        __atomic_store_n(&slow_,slow<SlowFrames?slow:uint32_t(SlowFrames),__ATOMIC_RELEASE);
+        uint32_t slow=__atomic_load_n(&slow_,__ATOMIC_ACQUIRE);
+        if(apart) {
+            close_=0;
+            if(slow<SlowFrames)++slow;
+        } else {
+            if(close_<HurryFrames)++close_;
+            if(close_>=HurryFrames)slow=0;
+        }
+        __atomic_store_n(&slow_,slow,__ATOMIC_RELEASE);
         if(slow>=SlowFrames && __atomic_load_n(&unhurried_,__ATOMIC_ACQUIRE) && due<since+period)due=since+period;
         const uint64_t cycles=khz*(done-since),soonest=since+cycles/top_khz+1;
         uint64_t by=__atomic_load_n(&deaf_,__ATOMIC_ACQUIRE)?due+period:due;
@@ -76,6 +84,7 @@ private:
     uint32_t frame_=0;                                 /* the most a frame asked for since the last window */
     uint32_t late_=0;                                  /* frames in a row that a higher clock was to bring in time and that were late */
     uint64_t last_=0;                                  /* when the last frame began */
+    uint32_t close_=0;                                  /* frame() thread only, alongside last_ */
     uint32_t slow_=0;                                  /* frames in a row far apart, up to SlowFrames */
     bool unhurried_=false;                             /* they are, and the GPU idles for more than a refresh between them */
     bool deaf_=false;                                  /* it did not: they get a refresh more for now */
